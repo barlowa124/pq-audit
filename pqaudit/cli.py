@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 
+from . import cbom
 from .cert import CertError, inspect_cert, load_cert
 from .scan import scan_cert_pem, scan_target
 
@@ -78,6 +79,12 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("path")
     sp.add_argument("--json", metavar="FILE")
 
+    sp = sub.add_parser(
+        "inventory", help="CBOM-style crypto inventory of a directory"
+    )
+    sp.add_argument("root", help="directory to scan")
+    sp.add_argument("--json", metavar="FILE")
+
     args = ap.parse_args(argv)
 
     if args.cmd == "cert":
@@ -108,6 +115,30 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(json.dumps(payload, indent=2))
         high = any(f.severity == "high" for f in info.findings)
+        return 1 if high else 0
+
+    if args.cmd == "inventory":
+        rep = cbom.inventory(args.root)
+        if args.json:
+            cbom.write_cbom(rep, args.json)
+        else:
+            print(f"root: {rep.root}  files: {rep.files_scanned}  "
+                  f"assets: {len(rep.assets)}")
+            for a in rep.assets:
+                kv = ", ".join(
+                    f"{k}={v}" for k, v in list(a.properties.items())[:6]
+                )
+                print(f"  {a.kind:11} {a.path}  [{kv}]")
+            sev_order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+            for f in sorted(
+                rep.findings, key=lambda x: sev_order.get(x["severity"], 9)
+            ):
+                loc = f" ({f['path']})" if f.get("path") else ""
+                print(f"  [{f['severity']:6}] {f['rule']:28} "
+                      f"{f['message']}{loc}")
+            for e in rep.errors:
+                print(f"  [error ] {e}", file=sys.stderr)
+        high = any(f["severity"] == "high" for f in rep.findings)
         return 1 if high else 0
 
     try:

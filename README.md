@@ -24,7 +24,8 @@ pqaudit/
   tls.py       openssl s_client group and version probes
   cert.py      certificate parsing and checks
   report.py    findings and HNDL exposure rating
-  cli.py       `pq-audit scan <host:port> [--watchlist file]`
+  cbom.py      directory inventory to CBOM JSON
+  cli.py       `pq-audit scan|cert|inventory`
 tests/         pytest suite with local TLS fixtures
 reports/       (gitignored) scan output
 ```
@@ -34,7 +35,16 @@ reports/       (gitignored) scan output
 ```bash
 pq-audit scan example.com:443
 pq-audit scan --watchlist hosts.txt --json reports/$(date +%F).jsonl
+pq-audit cert server.pem
+pq-audit inventory /etc/ssl --json cbom.json
 ```
+
+`inventory` walks a directory and writes a Cryptographic Bill of
+Materials document. It classifies certificates and private keys. It also
+reads TLS configuration and binaries. Findings flag deprecated
+directives and weak ciphers. They also flag old crypto libraries and
+encrypted keys. The summary answers whether the tree contains
+post-quantum material.
 
 ## Findings
 
