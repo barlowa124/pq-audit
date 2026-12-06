@@ -29,7 +29,17 @@ GROUPS = [
     "P-521",
 ]
 
-_WEAK_GROUPS = {"P-521"}  # large but not PQ; informational only
+# openssl prints curve names that differ from the -groups spelling
+# (P-256 negotiates as prime256v1). Aliases are matched as whole
+# tokens so X25519 does not match X25519MLKEM768.
+_GROUP_ALIASES = {
+    "X25519MLKEM768": {"x25519mlkem768"},
+    "SecP256r1MLKEM768": {"secp256r1mlkem768", "p256mlkem768"},
+    "X25519": {"x25519"},
+    "P-256": {"p-256", "prime256v1", "secp256r1"},
+    "P-384": {"p-384", "secp384r1"},
+    "P-521": {"p-521", "secp521r1"},
+}
 
 
 @dataclass
@@ -80,11 +90,9 @@ def _parse_brief(out: str, err: str) -> ProbeResult:
     m = re.search(r"Cipher\s*:\s*(\S+)", text)
     if m:
         res.cipher = m.group(1)
-    m = re.search(r"Peer Temp Key:\s*(\S+)", text)
-    if not m:
-        m = re.search(r"Server Temp Key:\s*(\S+)", text)
+    m = re.search(r"(?:Peer|Server) Temp Key:\s*(.+)", text)
     if m:
-        res.group = m.group(1)
+        res.group = m.group(1).strip()
     m = re.search(r"Verification:\s*(\S+)", text)
     if m:
         res.verify = m.group(1)
@@ -129,10 +137,20 @@ def probe(host: str, port: int = 443) -> TlsReport:
         report.protocols[label] = _parse_brief(out, err)
 
     for group in GROUPS:
-        out, err, _rc = _s_client(host, port, ["-groups", group])
+        # ML-KEM hybrids are TLS 1.3-only. Offering a single group means
+        # the client supports nothing else, so a completed handshake
+        # implies the server selected it; the parsed group name is a
+        # sanity check for middleboxes that rewrite the handshake.
+        out, err, _rc = _s_client(
+            host, port, ["-tls1_3", "-groups", group]
+        )
         res = _parse_brief(out, err)
-        # A group is supported if the handshake completed; the negotiated
-        # group may differ when the server picks its own preference, so
-        # also accept when res.group names our probe or handshake ok.
-        report.groups[group] = bool(res.ok)
+        if res.ok and res.group:
+            tokens = {
+                t for t in re.split(r"[^a-z0-9]+", res.group.lower()) if t
+            }
+            aliases = _GROUP_ALIASES.get(group, {group.lower()})
+            report.groups[group] = bool(tokens & aliases)
+        else:
+            report.groups[group] = res.ok
     return report

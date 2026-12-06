@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
-import tempfile
 from dataclasses import dataclass, field
 
 from . import cert as certmod
@@ -44,17 +42,12 @@ def _finding(rule, severity, message):
 
 def scan_cert_pem(pem: str, target: str) -> tuple[dict, list[dict]]:
     findings: list[dict] = []
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".pem", delete=False
-    ) as fh:
-        fh.write(pem)
-        path = fh.name
     try:
-        info = certmod.load_cert(path)
-    finally:
-        import os
-
-        os.unlink(path)
+        info = certmod.inspect_pem(pem)
+    except Exception as exc:  # noqa: BLE001 - report parse failure
+        return {}, [
+            _finding("CERT-PARSE", "high", f"certificate parse failed: {exc}")
+        ]
     cert_dict = {
         "subject": info.subject,
         "issuer": info.issuer,
@@ -85,6 +78,15 @@ def analyze_protocols(protocols: dict, groups: dict) -> list[dict]:
                     f"{label} handshake accepted",
                 )
             )
+    if protocols and not any(p.ok for p in protocols.values()):
+        findings.append(
+            _finding(
+                "TLS-UNREACHABLE",
+                "high",
+                "no TLS handshake completed on any probed version",
+            )
+        )
+        return findings
     pq_ok = [g for g in PQ_GROUPS if groups.get(g)]
     if pq_ok:
         findings.append(
@@ -95,9 +97,24 @@ def analyze_protocols(protocols: dict, groups: dict) -> list[dict]:
             )
         )
     elif groups and not any(groups.values()):
-        findings.append(
-            _finding("TLS-NO-GROUPS", "high", "no probed group completed")
-        )
+        t13 = protocols.get("TLS1.3")
+        if t13 and t13.ok:
+            findings.append(
+                _finding(
+                    "TLS-NO-GROUPS",
+                    "high",
+                    "TLS1.3 works but no probed group completed; "
+                    "local openssl may lack PQ group support",
+                )
+            )
+        else:
+            findings.append(
+                _finding(
+                    "TLS-NO-PQC",
+                    "medium",
+                    "TLS1.3 unavailable; hybrid PQ groups need TLS1.3",
+                )
+            )
     else:
         findings.append(
             _finding(

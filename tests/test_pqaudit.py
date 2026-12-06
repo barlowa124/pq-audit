@@ -108,6 +108,32 @@ class TestCert:
         info = certmod.load_cert(str(cp))
         assert any(f.rule == "CERT-SELF-SIGNED" for f in info.findings)
 
+    def test_no_basic_constraints(self):
+        # Extensionless cert must not crash the inspector.
+        key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "v1")])
+        now = dt.datetime.now(dt.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=30))
+            .sign(key, hashes.SHA256())
+        )
+        info = certmod.inspect_cert(cert)
+        assert info.is_ca is False
+        assert info.key_algorithm == "RSA"
+
+    def test_not_yet_valid(self):
+        key, cert = _make_cert(not_before_days_ago=-5, ca=True)
+        info = certmod.inspect_cert(cert)
+        assert any(f.rule == "CERT-NOT-YET-VALID" for f in info.findings)
+
 
 @pytest.fixture(scope="module")
 def tls_server(tmp_path_factory):
@@ -186,6 +212,57 @@ class TestScan:
         rules = {f["rule"] for f in findings}
         assert "TLS-DEPRECATED-PROTOCOL" in rules
         assert "TLS-PQC-READY" in rules
+
+
+class TestHostPort:
+    @pytest.mark.parametrize(
+        "target,host,port",
+        [
+            ("example.com", "example.com", None),
+            ("example.com:8443", "example.com", 8443),
+            ("127.0.0.1:443", "127.0.0.1", 443),
+            ("::1", "::1", None),
+            ("[::1]", "::1", None),
+            ("[::1]:8443", "::1", 8443),
+        ],
+    )
+    def test_split(self, target, host, port):
+        from pqaudit.cli import _split_hostport
+
+        assert _split_hostport(target) == (host, port)
+
+    @pytest.mark.parametrize("target", ["host:abc", "[::1", "[::1]x:1"])
+    def test_bad_target(self, target):
+        from pqaudit.cli import _split_hostport
+
+        with pytest.raises(ValueError):
+            _split_hostport(target)
+
+    def test_scan_bad_port_exit2(self, capsys):
+        assert main(["scan", "host:abc", "--no-probe"]) == 2
+
+
+class TestScanPem:
+    def test_bad_pem(self):
+        cert_dict, findings = scanmod.scan_cert_pem("junk", "t")
+        assert cert_dict == {}
+        assert findings[0]["rule"] == "CERT-PARSE"
+
+    def test_unreachable(self):
+        class R:
+            def __init__(self, ok=False):
+                self.ok = ok
+                self.protocol = ""
+                self.cipher = ""
+                self.group = ""
+                self.verify = ""
+                self.error = "refused"
+
+        protos = {k: R() for k in ("TLS1.3", "TLS1.2", "TLS1.1", "TLS1.0")}
+        findings = scanmod.analyze_protocols(protos, {})
+        rules = {f["rule"] for f in findings}
+        assert "TLS-UNREACHABLE" in rules
+        assert "TLS-NO-PQC" not in rules
 
 
 class TestCLI:

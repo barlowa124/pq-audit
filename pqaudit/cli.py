@@ -39,6 +39,31 @@ def _print_report(rep) -> None:
         print(f"  [error ] {e}", file=sys.stderr)
 
 
+def _split_hostport(target: str) -> tuple[str, int | None]:
+    """Split host[:port], handling [v6]:port and bare IPv6."""
+    if target.startswith("["):
+        end = target.find("]")
+        if end == -1:
+            raise ValueError(f"unterminated IPv6 literal in {target!r}")
+        host = target[1:end]
+        rest = target[end + 1 :]
+        if rest.startswith(":"):
+            try:
+                return host, int(rest[1:])
+            except ValueError:
+                raise ValueError(f"bad port in {target!r}") from None
+        if rest:
+            raise ValueError(f"junk after IPv6 literal in {target!r}")
+        return host, None
+    if target.count(":") == 1:
+        host, p = target.rsplit(":", 1)
+        try:
+            return host, int(p)
+        except ValueError:
+            raise ValueError(f"bad port in {target!r}") from None
+    return target, None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pqaudit")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -85,12 +110,12 @@ def main(argv: list[str] | None = None) -> int:
         high = any(f.severity == "high" for f in info.findings)
         return 1 if high else 0
 
-    host = args.target
-    port = args.port
-    if ":" in host:
-        host, p = host.rsplit(":", 1)
-        port = port or int(p)
-    port = port or 443
+    try:
+        host, inline_port = _split_hostport(args.target)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    port = args.port or inline_port or 443
     rep = scan_target(host, port, do_probe=not args.no_probe)
     if args.json:
         with open(args.json, "w") as fh:

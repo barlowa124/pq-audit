@@ -37,6 +37,7 @@ class CertInfo:
     not_before: dt.datetime | None = None
     not_after: dt.datetime | None = None
     days_left: int | None = None
+    seconds_left: float | None = None
     sig_algorithm: str = ""
     key_algorithm: str = ""
     key_size: int = 0
@@ -55,11 +56,18 @@ def load_cert(path: str) -> CertInfo:
     return inspect_cert(cert)
 
 
+def inspect_pem(pem: str) -> CertInfo:
+    return inspect_cert(x509.load_pem_x509_certificate(pem.encode()))
+
+
 def inspect_cert(cert: x509.Certificate) -> CertInfo:
     info = CertInfo(
         subject=cert.subject.rfc4514_string(),
         issuer=cert.issuer.rfc4514_string(),
-        sig_algorithm=cert.signature_algorithm_oid._name,
+        sig_algorithm=getattr(
+            cert.signature_algorithm_oid, "_name",
+            str(cert.signature_algorithm_oid),
+        ),
         self_signed=cert.subject == cert.issuer,
     )
 
@@ -75,8 +83,13 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
     except x509.ExtensionNotFound:
         pass
 
-    bc = cert.extensions.get_extension_for_class(x509.BasicConstraints)
-    info.is_ca = bool(bc.value.ca)
+    try:
+        bc = cert.extensions.get_extension_for_class(
+            x509.BasicConstraints
+        )
+        info.is_ca = bool(bc.value.ca)
+    except x509.ExtensionNotFound:
+        pass
 
     pub = cert.public_key()
     if isinstance(pub, rsa.RSAPublicKey):
@@ -94,6 +107,7 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
     info.not_before = nb
     info.not_after = na
     info.days_left = (na - now).days
+    info.seconds_left = (na - now).total_seconds()
 
     _run_checks(cert, info, now)
     return info
@@ -101,10 +115,15 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
 
 def _run_checks(cert, info: CertInfo, now) -> None:
     f = info.findings.append
-    if info.days_left is not None:
-        if info.days_left < 0:
+    if info.not_before is not None and info.not_before > now:
+        f(Finding("CERT-NOT-YET-VALID", "high", "certificate not yet valid"))
+    seconds_left = info.seconds_left
+    if seconds_left is None and info.days_left is not None:
+        seconds_left = info.days_left * 86400
+    if seconds_left is not None:
+        if seconds_left < 0:
             f(Finding("CERT-EXPIRED", "high", "certificate expired"))
-        elif info.days_left < EXPIRY_WARN_DAYS:
+        elif seconds_left < EXPIRY_WARN_DAYS * 86400:
             f(
                 Finding(
                     "CERT-EXPIRING",
