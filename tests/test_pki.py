@@ -1,0 +1,357 @@
+"""Tests for chain validation and extended certificate checks."""
+
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa, rsa
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+from pqaudit import cert as certmod
+from pqaudit import pki
+from pqaudit.cli import main
+
+
+def _name(cn: str) -> x509.Name:
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+
+def _key_usage(ca: bool):
+    return x509.KeyUsage(
+        digital_signature=not ca,
+        content_commitment=False,
+        key_encipherment=not ca,
+        data_encipherment=False,
+        key_agreement=False,
+        key_cert_sign=ca,
+        crl_sign=ca,
+        encipher_only=None,
+        decipher_only=None,
+    )
+
+
+def _make_ca(cn, key, issuer_name, issuer_key, days=3650):
+    now = dt.datetime.now(dt.timezone.utc)
+    return (
+        x509.CertificateBuilder()
+        .subject_name(_name(cn))
+        .issuer_name(issuer_name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=days))
+        .add_extension(
+            x509.BasicConstraints(ca=True, path_length=None), critical=True
+        )
+        .add_extension(_key_usage(True), critical=True)
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
+            critical=False,
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()),
+            critical=False,
+        )
+        .sign(issuer_key, hashes.SHA256())
+    )
+
+
+def _make_leaf(cn, san_dns, key, issuer_name, issuer_key, eku=None):
+    now = dt.datetime.now(dt.timezone.utc)
+    b = (
+        x509.CertificateBuilder()
+        .subject_name(_name(cn))
+        .issuer_name(issuer_name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=365))
+        .add_extension(
+            x509.BasicConstraints(ca=False, path_length=None), critical=True
+        )
+        .add_extension(_key_usage(False), critical=True)
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.DNSName(d) for d in san_dns]
+            ),
+            critical=False,
+        )
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
+            critical=False,
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()),
+            critical=False,
+        )
+    )
+    if eku is not None:
+        b = b.add_extension(
+            x509.ExtendedKeyUsage(eku), critical=False
+        )
+    return b.sign(issuer_key, hashes.SHA256())
+
+
+def _pem(cert) -> bytes:
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
+class TestChainVerify:
+    def _fixture(self):
+        rk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ik = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        lk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        root = _make_ca("root", rk, _name("root"), rk)
+        inter = _make_ca("inter", ik, root.subject, rk)
+        leaf = _make_leaf(
+            "leaf", ["leaf.example.com"], lk, inter.subject, ik,
+            eku=[ExtendedKeyUsageOID.SERVER_AUTH],
+        )
+        return rk, root, inter, lk, leaf
+
+    def test_valid_chain(self):
+        _, root, inter, _, leaf = self._fixture()
+        res = pki.verify_chain(leaf, [inter], [root])
+        assert res.ok and res.depth == 3
+        assert res.chain[0].startswith("CN=leaf")
+        assert res.chain[-1].startswith("CN=root")
+
+    def test_untrusted_root(self):
+        _, _, inter, _, leaf = self._fixture()
+        other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        bad_root = _make_ca("other", other, _name("other"), other)
+        res = pki.verify_chain(leaf, [inter], [bad_root])
+        assert not res.ok and res.error
+
+    def test_name_mismatch(self):
+        _, root, inter, _, leaf = self._fixture()
+        res = pki.verify_chain(
+            leaf, [inter], [root], name="wrong.example.com"
+        )
+        assert not res.ok
+        assert "subjectAltName" in res.error
+
+    def test_client_eku_required(self):
+        _, root, inter, _, leaf = self._fixture()
+        res = pki.verify_chain(
+            leaf, [inter], [root], for_client=True
+        )
+        assert not res.ok
+
+    def test_bundle_roundtrip(self, tmp_path):
+        _, root, inter, _, leaf = self._fixture()
+        bundle = tmp_path / "chain.pem"
+        bundle.write_bytes(_pem(leaf) + _pem(inter))
+        rootf = tmp_path / "root.pem"
+        rootf.write_bytes(_pem(root))
+        certs = pki.load_cert_file(str(bundle))
+        assert len(certs) == 2
+        roots = pki.collect_roots([str(rootf)], [], False)
+        res = pki.verify_chain(certs[0], certs[1:], roots)
+        assert res.ok
+
+    def test_load_der(self, tmp_path):
+        _, root, _, _, _ = self._fixture()
+        f = tmp_path / "r.der"
+        f.write_bytes(root.public_bytes(serialization.Encoding.DER))
+        certs = pki.load_cert_file(str(f))
+        assert len(certs) == 1
+
+    def test_missing_file(self):
+        with pytest.raises(pki.ChainError):
+            pki.load_cert_file("/nonexistent/x.pem")
+
+
+class TestCertExtensions:
+    def test_key_usage_and_eku(self):
+        key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        now = dt.datetime.now(dt.timezone.utc)
+        name = _name("ext.test")
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=30))
+            .add_extension(
+                x509.BasicConstraints(ca=False, path_length=None),
+                critical=True,
+            )
+            .add_extension(_key_usage(False), critical=True)
+            .add_extension(
+                x509.ExtendedKeyUsage(
+                    [ExtendedKeyUsageOID.SERVER_AUTH]
+                ),
+                critical=False,
+            )
+            .add_extension(
+                x509.SubjectAlternativeName([x509.DNSName("a.b")]),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
+        info = certmod.inspect_cert(cert)
+        assert "digital_signature" in info.key_usage
+        assert "key_cert_sign" not in info.key_usage
+        assert info.extended_key_usage == ["serverAuth"]
+
+    def test_ca_without_cert_sign_flagged(self):
+        key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        now = dt.datetime.now(dt.timezone.utc)
+        name = _name("badca")
+        ku = x509.KeyUsage(
+            digital_signature=True,
+            content_commitment=False,
+            key_encipherment=False,
+            data_encipherment=False,
+            key_agreement=False,
+            key_cert_sign=False,
+            crl_sign=False,
+            encipher_only=None,
+            decipher_only=None,
+        )
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=30))
+            .add_extension(
+                x509.BasicConstraints(ca=True, path_length=None),
+                critical=True,
+            )
+            .add_extension(ku, critical=True)
+            .sign(key, hashes.SHA256())
+        )
+        info = certmod.inspect_cert(cert)
+        assert any(
+            f.rule == "CERT-CA-NO-CERT-SIGN" for f in info.findings
+        )
+
+    def test_leaf_without_san_flagged(self):
+        key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        now = dt.datetime.now(dt.timezone.utc)
+        name = _name("nosan")
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=30))
+            .add_extension(
+                x509.BasicConstraints(ca=False, path_length=None),
+                critical=True,
+            )
+            .sign(key, hashes.SHA256())
+        )
+        info = certmod.inspect_cert(cert)
+        assert any(f.rule == "CERT-NO-SAN" for f in info.findings)
+
+    def test_pqc_mldsa_cert_detected(self):
+        key = mldsa.MLDSA65PrivateKey.generate()
+        now = dt.datetime.now(dt.timezone.utc)
+        name = _name("pqc.example")
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=30))
+            .add_extension(
+                x509.BasicConstraints(ca=False, path_length=None),
+                critical=True,
+            )
+            .sign(key, None)
+        )
+        info = certmod.inspect_cert(cert)
+        assert info.pqc_signature == "ML-DSA-65"
+        assert info.pqc_key == "ML-DSA-65"
+        rules = {f.rule for f in info.findings}
+        assert "CERT-PQC-SIG" in rules and "CERT-PQC-KEY" in rules
+
+    def test_classical_cert_no_pqc(self):
+        key = ec.generate_private_key(ec.SECP256R1())
+        now = dt.datetime.now(dt.timezone.utc)
+        name = _name("ec.example")
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=30))
+            .sign(key, hashes.SHA256())
+        )
+        info = certmod.inspect_cert(cert)
+        assert info.pqc_signature == ""
+        assert info.pqc_key == ""
+
+
+class TestChainCLI:
+    def test_chain_cmd_ok(self, tmp_path, capsys):
+        rk = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        lk = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        root = _make_ca("cliroot", rk, _name("cliroot"), rk)
+        leaf = _make_leaf(
+            "cli", ["cli.example.com"], lk, root.subject, rk,
+            eku=[ExtendedKeyUsageOID.SERVER_AUTH],
+        )
+        bundle = tmp_path / "b.pem"
+        bundle.write_bytes(_pem(leaf))
+        rootf = tmp_path / "r.pem"
+        rootf.write_bytes(_pem(root))
+        rc = main(
+            [
+                "chain", str(bundle),
+                "--root", str(rootf),
+                "--no-system-roots",
+            ]
+        )
+        assert rc == 0
+        assert '"ok": true' in capsys.readouterr().out
+
+    def test_chain_cmd_fail(self, tmp_path):
+        lk = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        rk = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        root = _make_ca("otherroot", rk, _name("otherroot"), rk)
+        leaf = _make_leaf(
+            "cli2", ["cli2.example.com"], lk, root.subject, rk,
+            eku=[ExtendedKeyUsageOID.SERVER_AUTH],
+        )
+        bundle = tmp_path / "b.pem"
+        bundle.write_bytes(_pem(leaf))
+        rc = main(
+            [
+                "chain", str(bundle),
+                "--no-system-roots",
+                "--name", "x.example.com",
+            ]
+        )
+        # no trust anchors at all -> exit 2
+        assert rc == 2

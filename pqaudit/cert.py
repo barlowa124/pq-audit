@@ -16,6 +16,45 @@ MIN_RSA_BITS = 2048
 MIN_EC_BITS = 224
 EXPIRY_WARN_DAYS = 30
 
+# NIST CSOR arcs for FIPS 203/204/205 algorithms. Dotted-decimal OID to
+# display name; covers pure, pre-hash, and ML-KEM registrations.
+_PQC_SIG_OIDS = {
+    "2.16.840.1.101.3.4.3.17": "ML-DSA-44",
+    "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
+    "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
+    "2.16.840.1.101.3.4.3.20": "SLH-DSA-SHA2-128s",
+    "2.16.840.1.101.3.4.3.21": "SLH-DSA-SHA2-128f",
+    "2.16.840.1.101.3.4.3.22": "SLH-DSA-SHA2-192s",
+    "2.16.840.1.101.3.4.3.23": "SLH-DSA-SHA2-192f",
+    "2.16.840.1.101.3.4.3.24": "SLH-DSA-SHA2-256s",
+    "2.16.840.1.101.3.4.3.25": "SLH-DSA-SHA2-256f",
+    "2.16.840.1.101.3.4.3.26": "SLH-DSA-SHAKE-128s",
+    "2.16.840.1.101.3.4.3.27": "SLH-DSA-SHAKE-128f",
+    "2.16.840.1.101.3.4.3.28": "SLH-DSA-SHAKE-192s",
+    "2.16.840.1.101.3.4.3.29": "SLH-DSA-SHAKE-192f",
+    "2.16.840.1.101.3.4.3.30": "SLH-DSA-SHAKE-256s",
+    "2.16.840.1.101.3.4.3.31": "SLH-DSA-SHAKE-256f",
+    "2.16.840.1.101.3.4.3.32": "HashML-DSA-44-SHA512",
+    "2.16.840.1.101.3.4.3.33": "HashML-DSA-65-SHA512",
+    "2.16.840.1.101.3.4.3.34": "HashML-DSA-87-SHA512",
+}
+_PQC_KEY_OIDS = {
+    "2.16.840.1.101.3.4.4.1": "ML-KEM-512",
+    "2.16.840.1.101.3.4.4.2": "ML-KEM-768",
+    "2.16.840.1.101.3.4.4.3": "ML-KEM-1024",
+}
+_KEY_USAGE_ATTRS = (
+    "digital_signature",
+    "content_commitment",
+    "key_encipherment",
+    "data_encipherment",
+    "key_agreement",
+    "key_cert_sign",
+    "crl_sign",
+    "encipher_only",
+    "decipher_only",
+)
+
 
 class CertError(Exception):
     pass
@@ -43,6 +82,11 @@ class CertInfo:
     key_size: int = 0
     self_signed: bool = False
     is_ca: bool = False
+    key_usage: list[str] = field(default_factory=list)
+    extended_key_usage: list[str] = field(default_factory=list)
+    name_constraints: str = ""
+    pqc_signature: str = ""
+    pqc_key: str = ""
     findings: list[Finding] = field(default_factory=list)
 
 
@@ -91,7 +135,54 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
     except x509.ExtensionNotFound:
         pass
 
+    try:
+        ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+        info.key_usage = [
+            a for a in _KEY_USAGE_ATTRS[:7] if getattr(ku, a, False)
+        ]
+        # encipher_only/decipher_only raise unless key_agreement is set.
+        if ku.key_agreement:
+            for a in _KEY_USAGE_ATTRS[7:]:
+                if getattr(ku, a, False):
+                    info.key_usage.append(a)
+    except x509.ExtensionNotFound:
+        pass
+
+    try:
+        eku = cert.extensions.get_extension_for_class(
+            x509.ExtendedKeyUsage
+        ).value
+        info.extended_key_usage = [
+            getattr(o, "_name", str(o)) for o in eku
+        ]
+    except x509.ExtensionNotFound:
+        pass
+
+    try:
+        nc = cert.extensions.get_extension_for_class(
+            x509.NameConstraints
+        ).value
+        parts = []
+        if nc.permitted_subtrees:
+            parts.append(
+                f"permitted={len(nc.permitted_subtrees)}"
+            )
+        if nc.excluded_subtrees:
+            parts.append(f"excluded={len(nc.excluded_subtrees)}")
+        info.name_constraints = ",".join(parts)
+    except x509.ExtensionNotFound:
+        pass
+
+    sig_oid = str(cert.signature_algorithm_oid)
+    info.pqc_signature = _PQC_SIG_OIDS.get(sig_oid, "")
+    if not info.pqc_signature:
+        name = getattr(cert.signature_algorithm_oid, "_name", "")
+        low = name.lower()
+        if "ml-dsa" in low or "slh-dsa" in low:
+            info.pqc_signature = name
+
     pub = cert.public_key()
+    pub_type = type(pub).__name__
     if isinstance(pub, rsa.RSAPublicKey):
         info.key_algorithm = "RSA"
         info.key_size = pub.key_size
@@ -99,7 +190,15 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
         info.key_algorithm = f"EC-{pub.curve.name}"
         info.key_size = pub.curve.key_size
     else:
-        info.key_algorithm = type(pub).__name__
+        info.key_algorithm = pub_type
+        # ML-DSA/ML-KEM public key classes carry the parameter set in
+        # the type name, e.g. MLDSA65PublicKey, MLKEM1024PublicKey.
+        compact = pub_type.replace("PublicKey", "")
+        for prefix, label in (("MLDSA", "ML-DSA-"), ("MLKEM", "ML-KEM-")):
+            if compact.startswith(prefix):
+                param = compact[len(prefix):]
+                info.pqc_key = f"{label}{param}"
+                info.key_algorithm = info.pqc_key
 
     now = dt.datetime.now(dt.timezone.utc)
     nb = cert.not_valid_before_utc
@@ -154,3 +253,43 @@ def _run_checks(cert, info: CertInfo, now) -> None:
     # Deprecated curves: only flag named weak ones; Curve25519 is fine.
     if "secp192" in info.key_algorithm.lower() or "secp160" in info.key_algorithm.lower():
         f(Finding("CERT-DEPRECATED-CURVE", "high", info.key_algorithm))
+    if info.pqc_signature:
+        f(
+            Finding(
+                "CERT-PQC-SIG",
+                "info",
+                f"post-quantum signature algorithm {info.pqc_signature}",
+            )
+        )
+    if info.pqc_key:
+        f(
+            Finding(
+                "CERT-PQC-KEY",
+                "info",
+                f"post-quantum key algorithm {info.pqc_key}",
+            )
+        )
+    if info.is_ca and info.key_usage and "key_cert_sign" not in info.key_usage:
+        f(
+            Finding(
+                "CERT-CA-NO-CERT-SIGN",
+                "high",
+                "CA certificate keyUsage lacks keyCertSign",
+            )
+        )
+    if info.is_ca and info.extended_key_usage:
+        f(
+            Finding(
+                "CERT-CA-EKU",
+                "low",
+                "CA certificate carries extendedKeyUsage",
+            )
+        )
+    if not info.is_ca and not info.san_dns and not info.san_ips:
+        f(
+            Finding(
+                "CERT-NO-SAN",
+                "medium",
+                "non-CA certificate has no subjectAltName",
+            )
+        )

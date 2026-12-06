@@ -1,0 +1,167 @@
+"""Certificate chain building and path validation.
+
+Wraps cryptography.x509.verification (rust-based path validation with
+name constraints, EKU, and validity enforcement) plus PEM bundle
+loading and trust-store assembly.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.x509 import verification
+
+CERT_SUFFIXES = {".pem", ".crt", ".cer", ".der"}
+
+
+class ChainError(Exception):
+    pass
+
+
+@dataclass
+class ChainResult:
+    ok: bool
+    subject: str = ""
+    chain: list[str] = field(default_factory=list)
+    depth: int = 0
+    error: str = ""
+
+
+def load_pem_certs(data: bytes) -> list[x509.Certificate]:
+    """Load every certificate in a PEM or single DER blob."""
+    certs: list[x509.Certificate] = []
+    if b"-----BEGIN CERTIFICATE-----" in data:
+        rest = data
+        while True:
+            start = rest.find(b"-----BEGIN CERTIFICATE-----")
+            if start == -1:
+                break
+            end = rest.find(b"-----END CERTIFICATE-----", start)
+            if end == -1:
+                break
+            end += len(b"-----END CERTIFICATE-----")
+            block = rest[start:end]
+            certs.append(x509.load_pem_x509_certificate(block))
+            rest = rest[end:]
+    else:
+        certs.append(x509.load_der_x509_certificate(data))
+    if not certs:
+        raise ChainError("no certificates found")
+    return certs
+
+
+def load_cert_file(path: str | Path) -> list[x509.Certificate]:
+    p = Path(path)
+    if not p.exists():
+        raise ChainError(f"no such file: {path}")
+    return load_pem_certs(p.read_bytes())
+
+
+def load_root_dir(path: str | Path) -> list[x509.Certificate]:
+    """Load every parseable certificate under a directory."""
+    roots: list[x509.Certificate] = []
+    for p in sorted(Path(path).rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in CERT_SUFFIXES:
+            continue
+        try:
+            roots.extend(load_cert_file(p))
+        except (ChainError, ValueError):
+            continue
+    if not roots:
+        raise ChainError(f"no certificates found under {path}")
+    return roots
+
+
+def default_roots() -> list[x509.Certificate]:
+    """System roots via certifi when installed."""
+    try:
+        import certifi
+    except ImportError as exc:
+        raise ChainError(
+            "certifi not installed; pass --root or --ca-dir"
+        ) from exc
+    return load_pem_certs(Path(certifi.where()).read_bytes())
+
+
+def collect_roots(
+    root_files: list[str], ca_dirs: list[str], use_system: bool
+) -> list[x509.Certificate]:
+    roots: list[x509.Certificate] = []
+    for f in root_files:
+        roots.extend(load_cert_file(f))
+    for d in ca_dirs:
+        roots.extend(load_root_dir(d))
+    if use_system:
+        roots.extend(default_roots())
+    # Deduplicate on DER encoding.
+    seen: set[bytes] = set()
+    uniq = []
+    for c in roots:
+        der = c.public_bytes(serialization.Encoding.DER)
+        if der not in seen:
+            seen.add(der)
+            uniq.append(c)
+    if not uniq:
+        raise ChainError("no trust anchors supplied")
+    return uniq
+
+
+def _subject_for(
+    cert: x509.Certificate, name: str | None
+) -> verification.Subject:
+    if name:
+        return verification.DNSName(name)
+    try:
+        san = cert.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        ).value
+        dns = san.get_values_for_type(x509.DNSName)
+        if dns:
+            return verification.DNSName(dns[0])
+    except x509.ExtensionNotFound:
+        pass
+    cn = cert.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
+    if cn:
+        return verification.DNSName(cn[0].value)
+    raise ChainError(
+        "leaf has no DNS SAN or CN; pass --name to set expected name"
+    )
+
+
+def verify_chain(
+    leaf: x509.Certificate,
+    intermediates: list[x509.Certificate],
+    roots: list[x509.Certificate],
+    name: str | None = None,
+    for_client: bool = False,
+    at_time: dt.datetime | None = None,
+) -> ChainResult:
+    """Validate leaf against roots. Returns ChainResult, never raises
+    on path-validation failure (VerificationError becomes error text)."""
+    subject = _subject_for(leaf, name)
+    builder = verification.PolicyBuilder().store(verification.Store(roots))
+    if at_time is not None:
+        builder = builder.time(at_time)
+    verifier = (
+        builder.build_client_verifier()
+        if for_client
+        else builder.build_server_verifier(subject)
+    )
+    try:
+        chain = verifier.verify(leaf, intermediates)
+    except verification.VerificationError as exc:
+        return ChainResult(
+            ok=False,
+            subject=leaf.subject.rfc4514_string(),
+            error=str(exc),
+        )
+    return ChainResult(
+        ok=True,
+        subject=leaf.subject.rfc4514_string(),
+        chain=[c.subject.rfc4514_string() for c in chain],
+        depth=len(chain),
+    )

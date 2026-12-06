@@ -7,6 +7,7 @@ import json
 import sys
 
 from . import cbom
+from . import pki
 from .cert import CertError, inspect_cert, load_cert
 from .scan import scan_cert_pem, scan_target
 
@@ -85,6 +86,43 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("root", help="directory to scan")
     sp.add_argument("--json", metavar="FILE")
 
+    sp = sub.add_parser(
+        "chain", help="validate a certificate chain against trust roots"
+    )
+    sp.add_argument(
+        "bundle",
+        help="PEM file: first certificate is the leaf, rest are "
+        "presented intermediates",
+    )
+    sp.add_argument(
+        "--root",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="PEM file of trust anchors (repeatable)",
+    )
+    sp.add_argument(
+        "--ca-dir",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="directory of CA certificates (repeatable)",
+    )
+    sp.add_argument(
+        "--no-system-roots",
+        action="store_true",
+        help="do not load the certifi root bundle",
+    )
+    sp.add_argument(
+        "--name",
+        default=None,
+        help="expected server DNS name (default: first SAN)",
+    )
+    sp.add_argument(
+        "--client", action="store_true", help="validate as client auth"
+    )
+    sp.add_argument("--json", metavar="FILE")
+
     args = ap.parse_args(argv)
 
     if args.cmd == "cert":
@@ -104,6 +142,11 @@ def main(argv: list[str] | None = None) -> int:
             "key_size": info.key_size,
             "self_signed": info.self_signed,
             "is_ca": info.is_ca,
+            "key_usage": info.key_usage,
+            "extended_key_usage": info.extended_key_usage,
+            "name_constraints": info.name_constraints,
+            "pqc_signature": info.pqc_signature,
+            "pqc_key": info.pqc_key,
             "findings": [
                 {"rule": f.rule, "severity": f.severity, "message": f.message}
                 for f in info.findings
@@ -140,6 +183,36 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  [error ] {e}", file=sys.stderr)
         high = any(f["severity"] == "high" for f in rep.findings)
         return 1 if high else 0
+
+    if args.cmd == "chain":
+        try:
+            certs = pki.load_cert_file(args.bundle)
+            roots = pki.collect_roots(
+                args.root, args.ca_dir, not args.no_system_roots
+            )
+            res = pki.verify_chain(
+                certs[0],
+                certs[1:],
+                roots,
+                name=args.name,
+                for_client=args.client,
+            )
+        except (pki.ChainError, ValueError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        payload = {
+            "subject": res.subject,
+            "ok": res.ok,
+            "depth": res.depth,
+            "chain": res.chain,
+            "error": res.error,
+        }
+        if args.json:
+            with open(args.json, "w") as fh:
+                json.dump(payload, fh, indent=2)
+        else:
+            print(json.dumps(payload, indent=2))
+        return 0 if res.ok else 1
 
     try:
         host, inline_port = _split_hostport(args.target)
