@@ -203,6 +203,181 @@ class TestInventory:
         assert doc["bomFormat"] == "CBOM"
 
 
+class TestCompliancePolicy:
+    def test_rsa2048_cert_flagged(self, tmp_path):
+        key, cert = _make_cert(key_size=2048)
+        _write_cert(tmp_path / "rsa2048.pem", cert)
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets
+                     if a.path.endswith("rsa2048.pem"))
+        assert asset.properties["compliance"] == "flagged"
+        assert any(f["rule"] == "CBOM-NONCOMPLIANT-ALGO"
+                   and f["severity"] == "high"
+                   for f in rep.findings)
+
+    def test_p384_cert_acceptable(self, tmp_path):
+        eckey = ec.generate_private_key(ec.SECP384R1())
+        _write_cert(tmp_path / "p384.pem", _make_cert(key=eckey)[1])
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets
+                     if a.path.endswith("p384.pem"))
+        assert asset.properties["compliance"] == "acceptable"
+
+    def test_compliance_rollup_in_json(self, fixture_dir):
+        rep = cbom.inventory(fixture_dir)
+        doc = rep.to_dict()
+        comp = doc["compliance"]
+        assert comp["flagged"] >= 1
+        assert "compliance-items" in doc
+        item = doc["compliance-items"][0]
+        assert {"path", "algorithm", "category", "reason"} <= set(item)
+
+    def test_compliance_summary_finding(self, fixture_dir):
+        rep = cbom.inventory(fixture_dir)
+        assert any(f["rule"] == "CBOM-COMPLIANCE-SUMMARY"
+                   for f in rep.findings)
+
+    def test_key_compliance(self, tmp_path):
+        key, _cert = _make_cert()
+        _write_key(tmp_path / "k.pem", key)
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets if a.kind == "private-key")
+        assert asset.properties["compliance"] == "flagged"
+
+
+class TestSSHAssets:
+    def test_ssh_config(self, tmp_path):
+        sshdir = tmp_path / ".ssh"
+        sshdir.mkdir()
+        (sshdir / "config").write_text(
+            "Host *\n"
+            "  KexAlgorithms curve25519-sha256,diffie-hellman-group14-sha256\n"
+            "  Ciphers aes128-ctr,aes256-ctr\n"
+            "  HostKeyAlgorithms ssh-ed25519,rsa-sha2-512\n"
+            "  IdentityFile ~/.ssh/id_ed25519\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets
+                     if a.path.endswith(".ssh/config"))
+        assert "ssh-kex" in asset.properties
+        assert "ssh-ciphers" in asset.properties
+        assert "ssh-hostkey" in asset.properties
+        assert "crypto-file-refs" in asset.properties
+        # curve25519 + group14 + ssh-ed25519 + rsa-sha2 all flagged
+        assert asset.properties["compliance"] == "flagged"
+        rules = {f["rule"] for f in rep.findings}
+        assert "CBOM-NONCOMPLIANT-ALGO" in rules
+
+    def test_ssh_config_pq_kex(self, tmp_path):
+        sshdir = tmp_path / ".ssh"
+        sshdir.mkdir()
+        (sshdir / "config").write_text(
+            "Host *\n"
+            "  KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets
+                     if a.path.endswith(".ssh/config"))
+        assert asset.properties["compliance"] == "flagged"
+        item = next(i for i in rep.compliance_items
+                    if i["algorithm"] == "mlkem768x25519-sha256")
+        assert item["category"] == "pqc"
+
+    def test_authorized_keys(self, tmp_path):
+        sshdir = tmp_path / ".ssh"
+        sshdir.mkdir()
+        (sshdir / "authorized_keys").write_text(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyMaterialHere user@host\n"
+            "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAA user2@host\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets
+                     if a.path.endswith("authorized_keys"))
+        assert asset.kind == "ssh-keys"
+        assert "ssh-ed25519" in asset.properties["key-algorithms"]
+        assert "ecdsa-sha2-nistp384" in asset.properties["key-algorithms"]
+        # ed25519 flagged, nistp384 acceptable -> worst is flagged
+        assert asset.properties["compliance"] == "flagged"
+
+    def test_known_hosts(self, tmp_path):
+        sshdir = tmp_path / ".ssh"
+        sshdir.mkdir()
+        (sshdir / "known_hosts").write_text(
+            "example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFake\n"
+            "[10.0.0.1]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh fake\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets
+                     if a.path.endswith("known_hosts"))
+        assert asset.kind == "ssh-keys"
+        assert "ssh-ed25519" in asset.properties["key-algorithms"]
+
+    def test_pub_key_file(self, tmp_path):
+        (tmp_path / "id_rsa.pub").write_text(
+            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC fake user@host\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets
+                     if a.path.endswith("id_rsa.pub"))
+        assert asset.kind == "ssh-keys"
+        assert "ssh-rsa" in asset.properties["key-algorithms"]
+
+    def test_non_key_pub_skipped(self, tmp_path):
+        (tmp_path / "random.pub").write_text("just some text\n")
+        rep = cbom.inventory(tmp_path)
+        assert all(not a.path.endswith(".pub") for a in rep.assets)
+
+
+class TestManifestAssets:
+    def test_requirements_txt(self, tmp_path):
+        (tmp_path / "requirements.txt").write_text(
+            "flask==3.0\ncryptography==43.0\npyjwt==2.8\nrequests\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets
+                     if a.path.endswith("requirements.txt"))
+        assert asset.kind == "manifest"
+        pkgs = asset.properties["crypto-packages"]
+        assert "cryptography" in pkgs and "pyjwt" in pkgs
+        assert "flask" not in pkgs and "requests" not in pkgs
+
+    def test_package_json(self, tmp_path):
+        (tmp_path / "package.json").write_text(
+            '{"dependencies": {"express": "4.x", '
+            '"jsonwebtoken": "9.0", "node-forge": "1.3"}}\n'
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets
+                     if a.path.endswith("package.json"))
+        assert asset.kind == "manifest"
+        pkgs = asset.properties["crypto-packages"]
+        assert "jsonwebtoken" in pkgs and "node-forge" in pkgs
+
+    def test_go_mod(self, tmp_path):
+        (tmp_path / "go.mod").write_text(
+            "module example.com/x\n\nrequire (\n"
+            "\tgolang.org/x/crypto v0.31.0\n"
+            "\tgithub.com/cloudflare/circl v1.6.1\n"
+            ")\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets if a.path.endswith("go.mod"))
+        pkgs = asset.properties["crypto-packages"]
+        assert "golang.org/x/crypto" in pkgs
+        assert "pq-capable-packages" in asset.properties
+
+    def test_manifest_without_crypto_skipped(self, tmp_path):
+        (tmp_path / "requirements.txt").write_text("flask\nrequests\n")
+        rep = cbom.inventory(tmp_path)
+        assert all(a.kind != "manifest" for a in rep.assets)
+
+    def test_pycrypto_deprecated_dep(self, tmp_path):
+        (tmp_path / "requirements.txt").write_text("pycrypto==2.6\n")
+        rep = cbom.inventory(tmp_path)
+        assert any(f["rule"] == "CBOM-DEPRECATED-DEP"
+                   for f in rep.findings)
+
+
 class TestCLIInventory:
     def test_inventory_cmd(self, fixture_dir, capsys):
         rc = main(["inventory", str(fixture_dir)])

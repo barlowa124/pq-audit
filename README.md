@@ -24,6 +24,7 @@ pqaudit/
   tls.py       openssl s_client group and version probes
   cert.py      certificate parsing, checks, PQC OID detection
   pki.py       PEM bundles, trust stores, chain validation
+  policy.py    NSA PP-26-4956 / CNSA algorithm classification
   report.py    findings and HNDL exposure rating
   cbom.py      directory inventory to CBOM JSON
   cli.py       `pq-audit scan|cert|chain|inventory`
@@ -53,11 +54,37 @@ the expected DNS name.
 post-quantum algorithms by their NIST CSOR object identifiers.
 
 `inventory` walks a directory and writes a Cryptographic Bill of
-Materials document. It classifies certificates and private keys. It also
-reads TLS configuration and binaries. Findings flag deprecated
-directives and weak ciphers. They also flag old crypto libraries and
-encrypted keys. The summary answers whether the tree contains
-post-quantum material.
+Materials document. It classifies certificates and private keys,
+including OpenSSH key blobs and passphrase-encrypted keys. It reads
+TLS configuration and binaries. SSH material comes from ssh_config
+algorithm lists and from OpenSSH key files. Key types come from
+authorized_keys and known_hosts, with.pub files handled the same
+way. Dependency manifests such as requirements.txt and
+package.json are searched for crypto packages, with a note on
+which carry post-quantum support.
+
+Every discovered algorithm name is classified against the NSA
+PP-26-4956 non-compliance list and the CNSA transition tiers.
+
+| Category | Algorithms |
+|---|---|
+| `pqc` | ML-KEM, ML-DSA, SLH-DSA, HashML-DSA, XMSS, LMS, Kyber, Dilithium, Falcon, hybrid groups |
+| `acceptable` | P-384, P-521, ffdhe3072, AES-256-GCM, ChaCha20-Poly1305, SHA-256, SHA-384, SHA-512, TLSv1.2, TLSv1.3 |
+| `flagged` | P-256, other non-CNSA curves, X25519, EdDSA, DSA, RSA-2048, DH-2048, BLS12-381, GOST, SM2 |
+| `deprecated` | Sub-2048 RSA and DH groups, sub-224-bit curves, SHA-1, MD5, RC4 suites, DES, 3DES, EXPORT, NULL, anon suites, SSLv3, TLSv1.0, TLSv1.1 |
+| `unknown` | names matching no known family |
+
+The JSON output carries a `compliance` rollup counting algorithm
+references per category. `compliance-items` records each classified
+algorithm with its path and reason. RSA names resolve through the
+measured key size when a certificate supplies one. At 3072 bits or
+more the verdict is `acceptable`. From 2048 through 3071 it is
+`flagged`. Below that it is `deprecated`. A bare RSA name with no
+measured size stays `flagged`. Findings flag deprecated protocol
+directives and weak ciphers. Non-compliant algorithms produce
+`CBOM-NONCOMPLIANT-ALGO` findings. Old crypto libraries and
+encrypted keys keep their dedicated checks. The summary answers
+whether the tree contains post-quantum material.
 
 ## Findings
 

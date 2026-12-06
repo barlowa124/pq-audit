@@ -71,6 +71,33 @@ string-level crypto library detection. Findings flag deprecated
 protocol directives and weak ciphers. Encrypted private keys and
 crypto libraries with known vulnerabilities are also reported.
 
+The December NSA advisory gave the inventory its second half. Every
+algorithm name the scanner encounters is now classified against the
+PP-26-4956 non-compliance list and the CNSA transition tiers.
+Post-quantum algorithms report as `pqc`. RSA-3072,
+P-384, and DH-3072 report as `acceptable` stopgaps. P-256, X25519,
+Ed25519, DSA, RSA-2048, and pairing-based cryptography report as
+`flagged`. SHA-1, RC4, and the TLSv1.0-1.1 protocol floor report
+as `deprecated`. SSH configuration and key lists are inventoried
+alongside TLS material, since the advisory covers SSH as well as
+TLS. Dependency manifests get searched for crypto packages and
+flagged when they carry PQ-capable or unmaintained libraries.
+
+A scan of a real ~/.ssh directory illustrates the output. The
+scan inventoried eight assets and produced eleven flagged
+algorithm references with zero post-quantum material. Ed25519
+and ssh-ed25519 key material accounts for most of the flagged
+references. The known_hosts lists added ssh-rsa and
+ecdsa-sha2-nistp256 entries. The ssh_config was inventoried and
+contributed a crypto-file reference outside the scanned tree.
+The compliance rollup counts references by category. Every
+compliance item records where an algorithm appeared and why it
+landed in its category. A scan of the system CA bundle
+classified 357 certificates. The acceptable set held 288 and the
+flagged set held 69. The flagged set includes every RSA-2048
+root and each P-256 certificate authority key that the March
+2027 Chrome interstitial targets.
+
 The cert inspector reports the certificate's extension profile and
 identifies post-quantum algorithms by their NIST CSOR object
 identifiers. A self-signed ML-DSA test certificate produces ML-DSA-65

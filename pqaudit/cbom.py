@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import Encoding
 
 from . import cert as certmod
+from . import policy
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".hg", ".svn"}
 MAX_TEXT_BYTES = 2 * 1024 * 1024
@@ -32,6 +33,98 @@ CONFIG_EXTS = {
     ".toml", ".env", ".properties", ".tf", ".hcl",
 }
 BINARY_EXTS = {".so", ".dll", ".exe", ".dylib", ".a", ".bin", ".war"}
+
+MANIFEST_NAMES = {
+    "requirements.txt", "pipfile", "pipfile.lock", "pyproject.toml",
+    "setup.py", "setup.cfg", "package.json", "package-lock.json",
+    "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json", "go.mod",
+    "go.sum", "cargo.toml", "cargo.lock", "gemfile", "gemfile.lock",
+    "pom.xml", "build.gradle", "build.gradle.kts", "packages.config",
+    "composer.json", "pubspec.yaml", "package.swift", "conanfile.txt",
+    "conanfile.py", "vcpkg.json", "packages.lock.json",
+    "environment.yml", "environment.yaml", "conda.yaml",
+}
+SSH_KEYLIST_NAMES = {
+    "authorized_keys", "authorized_keys2", "known_hosts",
+    "known_hosts.old", "id_rsa.pub", "id_dsa.pub", "id_ecdsa.pub",
+    "id_ed25519.pub",
+}
+SSH_CONFIG_NAMES = {"ssh_config", "sshd_config"}
+
+# OpenSSL cipher-string macros are directives, not algorithms.
+_CIPHER_MACROS = {
+    "HIGH", "MEDIUM", "LOW", "DEFAULT", "ALL", "COMPLEMENTOF",
+    "SUITEB", "SUITEB128", "SUITEB192", "SECLEVEL", "FIPS",
+    "COMPLEMENTOFALL", "KEEPER",
+}
+
+# SSH algorithm-list keywords mapped to inventory properties.
+_SSH_ALGO_KEYS = {
+    "kexalgorithms": "ssh-kex",
+    "hostkeyalgorithms": "ssh-hostkey",
+    "pubkeyacceptedalgorithms": "ssh-pubkey",
+    "casignaturealgorithms": "ssh-casig",
+    "ciphers": "ssh-ciphers",
+    "macs": "ssh-macs",
+}
+_SSH_FILE_KEYS = {"identityfile", "certificatefile"}
+_SSH_KEYWORD_RE = re.compile(
+    r"(?im)^\s*(KexAlgorithms|HostKeyAlgorithms|"
+    r"PubkeyAcceptedAlgorithms|CASignatureAlgorithms|Ciphers|MACs|"
+    r"IdentityFile|CertificateFile)\s+(.+?)\s*$"
+)
+_SSH_KEYTYPE_RE = re.compile(
+    r"\b(ssh-[a-z0-9-]+|ecdsa-sha2-[a-z0-9-]+|"
+    r"sk-[a-z0-9-]+@openssh\.com|rsa-sha2-[0-9]+|"
+    r"mlkem[0-9]+x[0-9]+-sha256)\b"
+)
+
+_CRYPTO_PACKAGES = [
+    "cryptography", "pyopenssl", "pyjwt", "jwcrypto",
+    "python-jose", "python_jose", "joserfc", "authlib",
+    "pycryptodome", "pycrypto", "paramiko", "oscrypto", "pynacl",
+    "pyhanko", "endesive", "node-forge", "jsonwebtoken",
+    "node-jose", "jsrsasign", "node-rsa", "openpgp", "tweetnacl",
+    "libsodium-wrappers", "libsodium", "pkijs", "@peculiar/webcrypto",
+    "@noble/curves", "@noble/hashes", "@noble/ciphers", "elliptic",
+    "jose", "golang.org/x/crypto", "cloudflare/circl", "gtank/kyber",
+    "go.step.sm/crypto", "lestrrat-go/jwx", "go-jose",
+    "aub.epfl.ch", "rustls", "aws-lc-rs", "aws-lc-sys", "liboqs",
+    "liboqs-rs", "pqcrypto", "openssl-sys", "rust-openssl",
+    "ed25519-dalek", "bouncycastle", "bcprov-jdk18on",
+    "bcprov-jdk15on", "bcprov", "bcpkix", "conscrypt", "rbnacl",
+    "net-ssh", "mbedtls", "wolfssl", "botan", "nettle", "gnutls",
+    "openssl", "jwt", "rsa", "signature",
+]
+_CRYPTO_PKG_RE = re.compile(
+    r"(?<![a-zA-Z0-9._@])("
+    + "|".join(
+        sorted((re.escape(p) for p in _CRYPTO_PACKAGES),
+               key=len, reverse=True)
+    )
+    + r")(?![a-zA-Z0-9._@])",
+    re.IGNORECASE,
+)
+_PQ_CAPABLE_DEPS = {
+    "liboqs", "liboqs-rs", "pqcrypto", "cloudflare/circl",
+    "aws-lc-rs", "aws-lc-sys", "botan", "openssl", "openssl-sys",
+    "rust-openssl", "bouncycastle", "bcprov", "bcprov-jdk15on",
+    "bcprov-jdk18on", "bcpkix",
+}
+_DEPRECATED_DEPS = {"pycrypto", "python-jose", "python_jose"}
+
+_CAT_RANK = {
+    "deprecated": 0, "flagged": 1, "unknown": 2,
+    "acceptable": 3, "pqc": 4,
+}
+_CAT_FINDINGS = {
+    "flagged": ("CBOM-NONCOMPLIANT-ALGO", "high",
+                "non-compliant algorithm(s)"),
+    "deprecated": ("CBOM-DEPRECATED-ALGO", "high",
+                   "deprecated algorithm(s)"),
+    "unknown": ("CBOM-UNKNOWN-ALGO", "info",
+                "unclassified algorithm(s)"),
+}
 
 # Deprecated protocol tokens that appear in TLS configs.
 _DEPRECATED_PROTO_RE = re.compile(
@@ -101,6 +194,8 @@ class InventoryReport:
     findings: list[dict] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     files_scanned: int = 0
+    compliance_items: list[dict] = field(default_factory=list)
+    compliance: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         components = []
@@ -125,6 +220,8 @@ class InventoryReport:
                 ],
             },
             "components": components,
+            "compliance": self.compliance,
+            "compliance-items": self.compliance_items,
             "findings": self.findings,
             "errors": self.errors,
         }
@@ -135,6 +232,52 @@ def _finding(rule, severity, message, path=""):
     if path:
         d["path"] = path
     return d
+
+
+def _flush_policy(path, judged, items, findings, skip=frozenset(),
+                  suppress_categories=frozenset()):
+    """Record algorithm verdicts and emit grouped policy findings.
+
+    ``judged`` is a list of ``(algorithm, key_size, Verdict)`` tuples.
+    Every judged algorithm lands in ``items`` for the report rollup.
+    Findings group by category, one per asset per category, and skip
+    algorithms already covered by a more specific finding (``skip``)
+    or whole categories suppressed by the caller.
+    """
+    by_cat: dict[str, list[str]] = {}
+    for algo, _size, verdict in judged:
+        items.append({
+            "path": str(path),
+            "algorithm": algo,
+            "category": verdict.category,
+            "reason": verdict.reason,
+        })
+        if (
+            verdict.category in _CAT_FINDINGS
+            and verdict.category not in suppress_categories
+            and algo not in skip
+            and _canon_proto(algo) not in skip
+        ):
+            by_cat.setdefault(verdict.category, []).append(algo)
+    for cat, (rule, sev, label) in _CAT_FINDINGS.items():
+        if cat not in by_cat:
+            continue
+        algos = sorted(set(by_cat[cat]))
+        shown = ", ".join(algos[:8])
+        if len(algos) > 8:
+            shown += f" +{len(algos) - 8} more"
+        findings.append(_finding(rule, sev, f"{label}: {shown}", str(path)))
+
+
+def _compliance_props(judged) -> dict:
+    """Worst-category compliance property pair for an asset."""
+    if not judged:
+        return {}
+    worst = min(judged, key=lambda j: _CAT_RANK[j[2].category])
+    return {
+        "compliance": worst[2].category,
+        "compliance-detail": worst[2].reason,
+    }
 
 
 def _iter_files(root: Path):
@@ -152,7 +295,7 @@ def _looks_like_private_key(data: bytes) -> bool:
     return b"PRIVATE KEY" in data
 
 
-def _cert_asset(path: Path, data: bytes) -> Asset | None:
+def _cert_asset(path: Path, data: bytes, items: list) -> Asset | None:
     try:
         if b"BEGIN" in data:
             cert = x509.load_pem_x509_certificate(data)
@@ -180,6 +323,19 @@ def _cert_asset(path: Path, data: bytes) -> Asset | None:
         {"rule": f.rule, "severity": f.severity, "message": f.message}
         for f in info.findings
     ]
+    judged = []
+    if info.key_algorithm:
+        v = policy.classify(info.key_algorithm, info.key_size)
+        judged.append((info.key_algorithm, info.key_size, v))
+    # cert.py already reports weak keys and deprecated curves; do not
+    # double-report the same algorithm through the policy layer.
+    covered = {f["rule"] for f in findings} & {
+        "CERT-WEAK-KEY", "CERT-DEPRECATED-CURVE",
+    }
+    suppress = {"flagged", "deprecated"} if covered else frozenset()
+    _flush_policy(path, judged, items, findings,
+                  suppress_categories=suppress)
+    props.update(_compliance_props(judged))
     return Asset(str(path), "certificate", info.subject or path.name,
                  props, findings)
 
@@ -201,7 +357,8 @@ def _read_str(buf: bytes, off: int) -> tuple[bytes, int]:
     return buf[off:off + n], off + n
 
 
-def _openssh_key_asset(path: Path, data: bytes) -> Asset | None:
+def _openssh_key_asset(path: Path, data: bytes,
+                       items: list) -> Asset | None:
     """Parse an openssh-key-v1 private key blob.
 
     The public half sits unencrypted ahead of the cipher-protected
@@ -242,19 +399,22 @@ def _openssh_key_asset(path: Path, data: bytes) -> Asset | None:
         "sk-ssh-ed25519@openssh.com": "Ed25519 (security key)",
         "sk-ecdsa-sha2-nistp256@openssh.com": "EC-P256 (security key)",
     }.get(alg, alg)
-    return Asset(
-        str(path), "private-key", path.name,
-        {"asset_type": "private-key", "algorithm": algo,
-         "key-size": "", "format": "openssh",
-         "encrypted": "false" if cipher == b"none" else "true",
-         "pq-status": _pq_status(algo)},
-        [],
-    )
+    judged = [(algo, 0, policy.classify(algo))]
+    findings: list[dict] = []
+    _flush_policy(path, judged, items, findings)
+    props = {
+        "asset_type": "private-key", "algorithm": algo,
+        "key-size": "", "format": "openssh",
+        "encrypted": "false" if cipher == b"none" else "true",
+        "pq-status": _pq_status(algo),
+    }
+    props.update(_compliance_props(judged))
+    return Asset(str(path), "private-key", path.name, props, findings)
 
 
-def _key_asset(path: Path, data: bytes) -> Asset | None:
+def _key_asset(path: Path, data: bytes, items: list) -> Asset | None:
     if b"OPENSSH PRIVATE KEY" in data:
-        return _openssh_key_asset(path, data)
+        return _openssh_key_asset(path, data, items)
     try:
         if b"BEGIN" in data:
             obj = serialization.load_pem_private_key(data, password=None)
@@ -262,13 +422,18 @@ def _key_asset(path: Path, data: bytes) -> Asset | None:
             obj = serialization.load_der_private_key(data, password=None)
     except TypeError:
         # Encrypted key: password required.
-        return Asset(
-            str(path), "private-key", path.name,
-            {"asset_type": "private-key", "encrypted": "true",
-             "pq-status": "unknown"},
-            [_finding("CBOM-ENCRYPTED-KEY", "info",
-                      "private key is passphrase-encrypted", str(path))],
-        )
+        findings = [
+            _finding("CBOM-ENCRYPTED-KEY", "info",
+                     "private key is passphrase-encrypted", str(path))]
+        judged = [("(encrypted)", 0, policy.Verdict("unknown", "passphrase-encrypted key"))]
+        items.append({
+            "path": str(path), "algorithm": "(encrypted)",
+            "category": "unknown",
+            "reason": "passphrase-encrypted key",
+        })
+        props = {"asset_type": "private-key", "encrypted": "true",
+                 "pq-status": "unknown", "compliance": "unknown"}
+        return Asset(str(path), "private-key", path.name, props, findings)
     except Exception:
         return None
     name = type(obj).__name__
@@ -287,13 +452,16 @@ def _key_asset(path: Path, data: bytes) -> Asset | None:
     else:
         algo = name
     size = getattr(obj, "key_size", 0) or 0
-    return Asset(
-        str(path), "private-key", path.name,
-        {"asset_type": "private-key", "algorithm": algo,
-         "key-size": str(size), "encrypted": "false",
-         "pq-status": _pq_status(algo)},
-        [],
-    )
+    judged = [(algo, size, policy.classify(algo, size))]
+    findings: list[dict] = []
+    _flush_policy(path, judged, items, findings)
+    props = {
+        "asset_type": "private-key", "algorithm": algo,
+        "key-size": str(size), "encrypted": "false",
+        "pq-status": _pq_status(algo),
+    }
+    props.update(_compliance_props(judged))
+    return Asset(str(path), "private-key", path.name, props, findings)
 
 
 def _canon_proto(token: str) -> str:
@@ -316,10 +484,13 @@ def _text(path: Path) -> str | None:
         return None
 
 
-def _config_asset(path: Path) -> Asset:
-    text = _text(path) or ""
+def _config_asset(path: Path, items: list,
+                  text: str | None = None) -> Asset:
+    if text is None:
+        text = _text(path) or ""
     props: dict[str, object] = {"asset_type": "config"}
     findings: list[dict] = []
+    judged: list[tuple[str, int, policy.Verdict]] = []
 
     protos = set()
     for m in _PROTOCOL_DIRECTIVE_RE.finditer(text):
@@ -329,6 +500,8 @@ def _config_asset(path: Path) -> Asset:
     proto_list = sorted(protos)
     if proto_list:
         props["protocols"] = ",".join(proto_list)
+        for p in proto_list:
+            judged.append((p, 0, policy.classify(p)))
     deprecated = sorted(
         {_canon_proto(m.group(1)) for m in _DEPRECATED_PROTO_RE.finditer(text)}
     )
@@ -345,6 +518,9 @@ def _config_asset(path: Path) -> Asset:
     ciphers = sorted(set(ciphers))
     if ciphers:
         props["cipher-suites"] = ",".join(ciphers[:64])
+        for c in ciphers:
+            if c.upper() not in _CIPHER_MACROS:
+                judged.append((c, 0, policy.classify(c)))
     weak = sorted({c for c in ciphers if _WEAK_CIPHER_RE.search(c)})
     if weak:
         findings.append(_finding(
@@ -357,6 +533,8 @@ def _config_asset(path: Path) -> Asset:
     groups = sorted(set(groups))
     if groups:
         props["named-groups"] = ",".join(groups[:32])
+        for g in groups:
+            judged.append((g, 0, policy.classify(g)))
         pq = [g for g in groups if "MLKEM" in g.upper() or "ML-KEM" in g.upper()]
         if pq:
             props["pq-material"] = "named-group:" + ",".join(pq)
@@ -367,11 +545,20 @@ def _config_asset(path: Path) -> Asset:
     refs = []
     for m in _CERTFILE_RE.finditer(text):
         val = m.group(1).strip().strip("'\"")
-        if val and not val.startswith(("$", "http")):
+        if (
+            val
+            and not val.startswith(("$", "http"))
+            and not any(ch.isspace() for ch in val)
+        ):
             refs.append(val)
     if refs:
         props["crypto-file-refs"] = ",".join(sorted(set(refs))[:16])
 
+    # Deprecated protocols and weak ciphers already have dedicated
+    # findings; skip re-reporting those exact strings through policy.
+    skip = set(deprecated) | set(weak)
+    _flush_policy(path, judged, items, findings, skip=skip)
+    props.update(_compliance_props(judged))
     return Asset(str(path), "config", path.name, props, findings)
 
 
@@ -429,6 +616,102 @@ def _binary_asset(path: Path) -> Asset:
     return Asset(str(path), "binary", path.name, props, findings)
 
 
+def _looks_like_ssh_config(text: str) -> bool:
+    return bool(_SSH_KEYWORD_RE.search(text))
+
+
+def _has_config_directives(text: str) -> bool:
+    return any(
+        rx.search(text)
+        for rx in (_PROTOCOL_DIRECTIVE_RE, _CIPHER_RE, _GROUP_RE,
+                   _CERTFILE_RE)
+    )
+
+
+def _ssh_config_asset(path: Path, items: list,
+                      text: str) -> Asset:
+    props: dict[str, object] = {"asset_type": "config", "ssh-config": "true"}
+    findings: list[dict] = []
+    judged: list[tuple[str, int, policy.Verdict]] = []
+    seen_props: dict[str, list[str]] = {}
+    refs: list[str] = []
+    for m in _SSH_KEYWORD_RE.finditer(text):
+        key = m.group(1).lower()
+        value = m.group(2).strip().strip("'\"")
+        # Drop trailing comments on the same line.
+        value = value.split("#", 1)[0].strip().rstrip(",")
+        if not value:
+            continue
+        if key in _SSH_ALGO_KEYS:
+            algos = [a.strip() for a in value.split(",") if a.strip()]
+            prop = _SSH_ALGO_KEYS[key]
+            seen_props.setdefault(prop, [])
+            for a in algos:
+                if a not in seen_props[prop]:
+                    seen_props[prop].append(a)
+                judged.append((a, 0, policy.classify(a)))
+        elif key in _SSH_FILE_KEYS:
+            refs.append(value)
+    for prop, algos in seen_props.items():
+        props[prop] = ",".join(sorted(set(algos))[:32])
+    if refs:
+        props["crypto-file-refs"] = ",".join(sorted(set(refs))[:16])
+    _flush_policy(path, judged, items, findings)
+    props.update(_compliance_props(judged))
+    return Asset(str(path), "config", path.name, props, findings)
+
+
+def _ssh_keylist_asset(path: Path, items: list,
+                       text: str) -> Asset | None:
+    algos = []
+    for m in _SSH_KEYTYPE_RE.finditer(text):
+        a = m.group(1)
+        if a not in algos:
+            algos.append(a)
+    if not algos:
+        return None
+    judged = [(a, 0, policy.classify(a)) for a in algos]
+    findings: list[dict] = []
+    _flush_policy(path, judged, items, findings)
+    props = {
+        "asset_type": "ssh-key-list",
+        "key-algorithms": ",".join(algos[:32]),
+        "key-type-count": str(len(algos)),
+    }
+    props.update(_compliance_props(judged))
+    return Asset(str(path), "ssh-keys", path.name, props, findings)
+
+
+def _manifest_asset(path: Path, text: str) -> Asset | None:
+    pkgs = []
+    for m in _CRYPTO_PKG_RE.finditer(text):
+        p = m.group(1)
+        if p.lower() not in {q.lower() for q in pkgs}:
+            pkgs.append(p)
+    if not pkgs:
+        return None
+    findings: list[dict] = []
+    pq = sorted({p for p in pkgs if p.lower() in _PQ_CAPABLE_DEPS})
+    dep = sorted({p for p in pkgs if p.lower() in _DEPRECATED_DEPS})
+    props: dict[str, object] = {
+        "asset_type": "dependency-manifest",
+        "crypto-packages": ",".join(sorted(pkgs)[:48]),
+        "crypto-package-count": str(len(pkgs)),
+    }
+    if pq:
+        props["pq-capable-packages"] = ",".join(pq[:24])
+        findings.append(_finding(
+            "CBOM-PQ-CAPABLE-DEP", "info",
+            f"dependencies with PQ algorithm support: {', '.join(pq[:8])}",
+            str(path)))
+    if dep:
+        findings.append(_finding(
+            "CBOM-DEPRECATED-DEP", "low",
+            f"unmaintained crypto dependencies: {', '.join(dep[:8])}",
+            str(path)))
+    return Asset(str(path), "manifest", path.name, props, findings)
+
+
 def _classify(path: Path) -> str | None:
     ext = path.suffix.lower()
     name = path.name.lower()
@@ -440,6 +723,20 @@ def _classify(path: Path) -> str | None:
         return "binary"
     if ext in CERT_EXTS or ext in KEY_EXTS:
         return "cert-or-key"
+    if name in MANIFEST_NAMES or (
+        name.startswith("requirements") and ext == ".txt"
+    ):
+        return "manifest"
+    if name in SSH_CONFIG_NAMES:
+        return "ssh-config"
+    if (
+        name in SSH_KEYLIST_NAMES
+        or name.startswith("known_hosts")
+        or ext == ".pub"
+    ):
+        return "ssh-keylist"
+    if name == "config":
+        return "maybe-config"
     if ext in CONFIG_EXTS or name in {
         "nginx.conf", "httpd.conf", "openssl.cnf", ".env",
         "dockerfile", "makefile",
@@ -451,9 +748,12 @@ def _classify(path: Path) -> str | None:
 def inventory(root: str | Path) -> InventoryReport:
     root_path = Path(root)
     rep = InventoryReport(root=str(root_path))
+    items: list[dict] = []
     if not root_path.is_dir():
         rep.errors.append(f"not a directory: {root_path}")
         return rep
+    text_kinds = {"config", "maybe-config", "ssh-config",
+                  "ssh-keylist", "manifest"}
     for path in _iter_files(root_path):
         kind = _classify(path)
         try:
@@ -476,12 +776,12 @@ def inventory(root: str | Path) -> InventoryReport:
             else:
                 continue
         rep.files_scanned += 1
-        if kind in ("binary",):
+        if kind == "binary":
             asset = _binary_asset(path)
             rep.assets.append(asset)
             rep.findings.extend(asset.findings)
             continue
-        if size > MAX_TEXT_BYTES and kind == "config":
+        if kind in text_kinds and size > MAX_TEXT_BYTES:
             continue
         try:
             data = path.read_bytes()
@@ -494,21 +794,50 @@ def inventory(root: str | Path) -> InventoryReport:
                 _looks_like_private_key(data)
                 and not _looks_like_pem_cert(data)
             ):
-                asset = _key_asset(path, data)
+                asset = _key_asset(path, data, items)
             else:
-                asset = _cert_asset(path, data)
+                asset = _cert_asset(path, data, items)
                 if asset is None and _looks_like_private_key(data):
-                    asset = _key_asset(path, data)
-        elif kind == "config":
-            asset = _config_asset(path)
+                    asset = _key_asset(path, data, items)
+        elif kind in ("config", "ssh-config", "ssh-keylist", "manifest",
+                      "maybe-config"):
+            text = data.decode("utf-8", errors="replace")
+            if kind == "config":
+                asset = _config_asset(path, items, text)
+            elif kind == "ssh-config":
+                asset = _ssh_config_asset(path, items, text)
+            elif kind == "ssh-keylist":
+                asset = _ssh_keylist_asset(path, items, text)
+            elif kind == "manifest":
+                asset = _manifest_asset(path, text)
+            else:  # maybe-config: generic "config" filename
+                if _looks_like_ssh_config(text):
+                    asset = _ssh_config_asset(path, items, text)
+                elif _has_config_directives(text):
+                    asset = _config_asset(path, items, text)
         if asset is not None:
             rep.assets.append(asset)
             rep.findings.extend(asset.findings)
+    rep.compliance_items = items
     _summary_findings(rep)
     return rep
 
 
 def _summary_findings(rep: InventoryReport) -> None:
+    counts = {c: 0 for c in policy.CATEGORIES}
+    for it in rep.compliance_items:
+        counts[it["category"]] = counts.get(it["category"], 0) + 1
+    rep.compliance = {
+        **counts,
+        "algorithm-references": len(rep.compliance_items),
+    }
+    rep.findings.append(_finding(
+        "CBOM-COMPLIANCE-SUMMARY", "info",
+        "compliance: "
+        f"{counts['pqc']} pqc, {counts['acceptable']} acceptable, "
+        f"{counts['flagged']} flagged, {counts['deprecated']} "
+        f"deprecated, {counts['unknown']} unknown algorithm "
+        f"reference(s) across {len(rep.assets)} asset(s)"))
     certs = [a for a in rep.assets if a.kind == "certificate"]
     keys = [a for a in rep.assets if a.kind == "private-key"]
     pq_certs = [a for a in certs if a.properties.get("pq-status") == "post-quantum"]
@@ -532,7 +861,11 @@ def _summary_findings(rep: InventoryReport) -> None:
             "CBOM-INVENTORY-SUMMARY", "info",
             f"{len(certs)} certificate(s), {len(keys)} private key(s), "
             f"{sum(1 for a in rep.assets if a.kind == 'config')} config(s), "
-            f"{sum(1 for a in rep.assets if a.kind == 'binary')} binary(ies)"))
+            f"{sum(1 for a in rep.assets if a.kind == 'binary')} binary(ies), "
+            f"{sum(1 for a in rep.assets if a.kind == 'ssh-keys')} "
+            f"ssh key list(s), "
+            f"{sum(1 for a in rep.assets if a.kind == 'manifest')} "
+            f"manifest(s)"))
 
 
 def write_cbom(rep: InventoryReport, path: str | Path) -> None:

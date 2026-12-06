@@ -168,10 +168,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"root: {rep.root}  files: {rep.files_scanned}  "
                   f"assets: {len(rep.assets)}")
             for a in rep.assets:
-                kv = ", ".join(
-                    f"{k}={v}" for k, v in list(a.properties.items())[:6]
+                props = sorted(
+                    a.properties.items(),
+                    key=lambda kv: kv[0] != "compliance",
                 )
+                kv = ", ".join(f"{k}={v}" for k, v in props[:6])
                 print(f"  {a.kind:11} {a.path}  [{kv}]")
+            if rep.compliance:
+                c = rep.compliance
+                print(
+                    f"compliance: pqc={c.get('pqc', 0)} "
+                    f"acceptable={c.get('acceptable', 0)} "
+                    f"flagged={c.get('flagged', 0)} "
+                    f"deprecated={c.get('deprecated', 0)} "
+                    f"unknown={c.get('unknown', 0)}"
+                )
             sev_order = {"high": 0, "medium": 1, "low": 2, "info": 3}
             for f in sorted(
                 rep.findings, key=lambda x: sev_order.get(x["severity"], 9)
