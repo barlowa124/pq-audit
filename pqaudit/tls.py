@@ -1,0 +1,138 @@
+"""TLS probing via openssl s_client subprocess."""
+
+from __future__ import annotations
+
+import re
+import socket
+import ssl
+import subprocess
+from dataclasses import dataclass, field
+
+OPENSSL = "openssl"
+PROBE_TIMEOUT = 8
+
+# (label, s_client version flag or None for default)
+PROTOCOLS = [
+    ("TLS1.3", "-tls1_3"),
+    ("TLS1.2", "-tls1_2"),
+    ("TLS1.1", "-tls1_1"),
+    ("TLS1.0", "-tls1"),
+]
+
+# Groups probed for post-quantum readiness, most preferred first.
+GROUPS = [
+    "X25519MLKEM768",
+    "SecP256r1MLKEM768",
+    "X25519",
+    "P-256",
+    "P-384",
+    "P-521",
+]
+
+_WEAK_GROUPS = {"P-521"}  # large but not PQ; informational only
+
+
+@dataclass
+class ProbeResult:
+    ok: bool
+    protocol: str = ""
+    cipher: str = ""
+    group: str = ""
+    verify: str = ""
+    error: str = ""
+
+
+@dataclass
+class TlsReport:
+    host: str
+    port: int
+    protocols: dict[str, ProbeResult] = field(default_factory=dict)
+    groups: dict[str, bool] = field(default_factory=dict)
+    cert_pem: str = ""
+    cert_error: str = ""
+
+
+def _s_client(host: str, port: int, extra: list[str]) -> tuple[str, str, int]:
+    cmd = [
+        OPENSSL, "s_client",
+        "-connect", f"{host}:{port}",
+        "-servername", host,
+        "-brief",
+        *extra,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT
+        )
+        return proc.stdout, proc.stderr, proc.returncode
+    except subprocess.TimeoutExpired:
+        return "", "timeout", -1
+    except OSError as exc:
+        return "", str(exc), -1
+
+
+def _parse_brief(out: str, err: str) -> ProbeResult:
+    res = ProbeResult(ok=False)
+    text = out + "\n" + err
+    m = re.search(r"Protocol\s*:\s*(\S+)", text)
+    if m:
+        res.protocol = m.group(1)
+    m = re.search(r"Cipher\s*:\s*(\S+)", text)
+    if m:
+        res.cipher = m.group(1)
+    m = re.search(r"Peer Temp Key:\s*(\S+)", text)
+    if not m:
+        m = re.search(r"Server Temp Key:\s*(\S+)", text)
+    if m:
+        res.group = m.group(1)
+    m = re.search(r"Verification:\s*(\S+)", text)
+    if m:
+        res.verify = m.group(1)
+    if "CONNECTION ESTABLISHED" in text or "Verification: OK" in text or res.protocol:
+        res.ok = True
+    elif "handshake failure" in text.lower() or "no protocols available" in text.lower() or "wrong version number" in text.lower():
+        res.error = "handshake rejected"
+    else:
+        res.error = (err.strip().splitlines() or ["unknown"])[-1][:160]
+    return res
+
+
+def fetch_cert(host: str, port: int) -> tuple[str, str]:
+    """Return (pem_chain, error)."""
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((host, port), timeout=PROBE_TIMEOUT) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ss:
+                der = ss.getpeercert(binary_form=True)
+        if not der:
+            return "", "no peer cert"
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+
+        cert = x509.load_der_x509_certificate(der)
+        return (
+            cert.public_bytes(serialization.Encoding.PEM).decode(),
+            "",
+        )
+    except Exception as exc:  # noqa: BLE001 - report any TLS failure
+        return "", str(exc)[:200]
+
+
+def probe(host: str, port: int = 443) -> TlsReport:
+    report = TlsReport(host=host, port=port)
+    report.cert_pem, report.cert_error = fetch_cert(host, port)
+
+    for label, flag in PROTOCOLS:
+        out, err, _rc = _s_client(host, port, [flag] if flag else [])
+        report.protocols[label] = _parse_brief(out, err)
+
+    for group in GROUPS:
+        out, err, _rc = _s_client(host, port, ["-groups", group])
+        res = _parse_brief(out, err)
+        # A group is supported if the handshake completed; the negotiated
+        # group may differ when the server picks its own preference, so
+        # also accept when res.group names our probe or handshake ok.
+        report.groups[group] = bool(res.ok)
+    return report
