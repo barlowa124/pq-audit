@@ -539,3 +539,48 @@ class TestFifthPassRegressions:
     ])
     def test_pq_status_compact_names(self, algo):
         assert cbom._pq_status(algo) == "post-quantum"
+
+
+class TestSixthPassRegressions:
+    @pytest.mark.skipif(
+        not hasattr(os, "mkfifo"), reason="POSIX FIFOs only"
+    )
+    def test_fifo_is_skipped_not_read(self, tmp_path):
+        os.mkfifo(tmp_path / "x.pem")
+        rep = cbom.inventory(tmp_path)
+        assert rep.files_scanned == 0
+
+    def test_cipher_string_exclusions_are_not_enabled(self, tmp_path):
+        (tmp_path / "nginx.conf").write_text(
+            "ssl_protocols TLSv1.2 TLS1.0;\n"
+            "ssl_ciphers HIGH:!aNULL:!MD5 @SECLEVEL=2;\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        rules = {f["rule"] for f in rep.findings}
+        assert "CBOM-WEAK-CIPHER" not in rules
+        algos = {i["algorithm"] for i in rep.compliance_items}
+        assert "!aNULL" not in algos
+        assert "!MD5" not in algos
+        assert "@SECLEVEL=2" not in algos
+        tls10 = next(
+            i for i in rep.compliance_items if i["algorithm"] == "TLS1.0"
+        )
+        assert tls10["category"] == "deprecated"
+
+    @pytest.mark.parametrize("bad_first", [False, True])
+    def test_pem_bundle_salvages_valid_certificates(self, tmp_path,
+                                                    bad_first):
+        _key, cert = _make_cert()
+        pem = cert.public_bytes(serialization.Encoding.PEM)
+        bad = (
+            b"-----BEGIN CERTIFICATE-----\n!!!notb64!!!\n"
+            b"-----END CERTIFICATE-----\n"
+        )
+        data = bad + pem if bad_first else pem + bad
+        (tmp_path / "bundle.pem").write_bytes(data)
+        rep = cbom.inventory(tmp_path)
+        certs = [a for a in rep.assets if a.kind == "certificate"]
+        assert len(certs) == 1
+        assert any(
+            "bundle.pem" in e and "unparseable" in e for e in rep.errors
+        )

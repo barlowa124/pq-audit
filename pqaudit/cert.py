@@ -307,9 +307,20 @@ def _run_checks(cert, info: CertInfo, now) -> None:
             )
     if info.self_signed and not info.is_ca:
         f(Finding("CERT-SELF-SIGNED", "medium", "self-signed leaf cert"))
+    sha1_reported = md5_reported = False
     if info.sig_algorithm and "sha1" in info.sig_algorithm.lower():
         f(Finding("CERT-SHA1", "high", "SHA-1 signature algorithm"))
+        sha1_reported = True
     if info.sig_algorithm and "md5" in info.sig_algorithm.lower():
+        f(Finding("CERT-MD5", "high", "MD5 signature algorithm"))
+        md5_reported = True
+    # OID display names hide the hash for parameterized schemes
+    # (RSASSA-PSS carries no hash choice in its name). Ask the
+    # cryptography object directly when one is available.
+    hash_alg = getattr(cert, "signature_hash_algorithm", None)
+    if isinstance(hash_alg, hashes.SHA1) and not sha1_reported:
+        f(Finding("CERT-SHA1", "high", "SHA-1 signature algorithm"))
+    elif isinstance(hash_alg, hashes.MD5) and not md5_reported:
         f(Finding("CERT-MD5", "high", "MD5 signature algorithm"))
     if info.key_algorithm == "RSA" and info.key_size < MIN_RSA_BITS:
         f(

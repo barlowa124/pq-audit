@@ -544,3 +544,63 @@ class TestFifthPassRegressions:
         assert "-servername" not in seen[0]
         assert "-servername" not in seen[1]
         assert "-servername" in seen[2]
+
+
+class TestSixthPassRegressions:
+    def test_fetch_cert_sends_no_sni_for_ip_literals(self, monkeypatch):
+        seen = {}
+
+        class FakeSock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class FakeSSLSock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def getpeercert(self, binary_form=False):
+                return b""
+
+        class FakeCtx:
+            def wrap_socket(self, sock, server_hostname=None):
+                seen["sni"] = server_hostname
+                return FakeSSLSock()
+
+        monkeypatch.setattr(
+            tlsmod.socket, "create_connection",
+            lambda addr, timeout=None: FakeSock(),
+        )
+        monkeypatch.setattr(
+            tlsmod.ssl, "create_default_context", lambda: FakeCtx()
+        )
+        tlsmod.fetch_cert("127.0.0.1", 443)
+        assert seen["sni"] is None
+        tlsmod.fetch_cert("[::1]", 443)
+        assert seen["sni"] is None
+        tlsmod.fetch_cert("example.com", 443)
+        assert seen["sni"] == "example.com"
+
+    def test_pss_hash_detected_via_hash_object(self):
+        from types import SimpleNamespace
+
+        info = certmod.CertInfo(
+            subject="s", issuer="i",
+            sig_algorithm="rsassa-pss",
+            key_algorithm="RSA", key_size=3072, san_dns=["x.example"],
+        )
+        fake_cert = SimpleNamespace(
+            signature_hash_algorithm=hashes.SHA1()
+        )
+        certmod._run_checks(
+            fake_cert, info, dt.datetime.now(dt.timezone.utc)
+        )
+        assert any(
+            f.rule == "CERT-SHA1" and f.severity == "high"
+            for f in info.findings
+        )

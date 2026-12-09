@@ -58,8 +58,8 @@ _DEPRECATED_TOKENS = {
 _DEPRECATED_DH_RE = re.compile(r"group[125](?![0-9])")
 _DH_SMALL_RE = re.compile(r"(?:ffdhe|dh)(512|768|1024|1536)")
 _DEPRECATED_PROTOCOLS = {
-    "sslv2", "sslv3", "tlsv1", "tlsv10", "tlsv11", "tls1",
-    "dtlsv10", "dtls10", "dtlsv1",
+    "sslv2", "sslv3", "sslv23", "tlsv1", "tlsv10", "tlsv11", "tls1",
+    "tls10", "tls11", "dtlsv10", "dtls10", "dtlsv1",
 }
 _DEPRECATED_CURVES = (
     "secp112", "secp128", "secp160", "secp192", "prime192",
@@ -84,7 +84,7 @@ _EC_INDICATORS = (
     "secp", "prime256", "prime239", "nistp", "sect", "c2pnb",
     "c2tnb", "brainpool", "curve25519", "curve448", "x25519",
     "x448", "ed25519", "ed448", "ecdh", "ecdsa", "gost",
-    "p256", "p384", "p521", "p224", "p192",
+    "p256", "p384", "p521", "p224", "p192", "p160", "p128", "p112",
 )
 
 # DH key-exchange indicators.
@@ -125,7 +125,8 @@ _CIPHER_DEPRECATED_TOKENS = _DEPRECATED_TOKENS | {
 _MODERN_PRIMITIVE_PREFIXES = (
     "aes", "aria", "camellia", "chacha", "salsa", "poly1305", "gcm",
     "ccm", "cbc", "ctr", "cfb", "ofb", "hmac", "sha2",
-    "sha3", "hkdf", "argon2", "scrypt", "pbkdf2", "bcrypt",
+    "sha3", "shake", "cshake", "kmac", "turboshake",
+    "hkdf", "argon2", "scrypt", "pbkdf2", "bcrypt",
 )
 _MODERN_PRIMITIVE_TOKENS = {
     "sha256", "sha384", "sha512", "sha2", "sha3", "hmac",
@@ -185,6 +186,18 @@ def _rsa_verdict(key_size: int) -> Verdict:
     )
 
 
+# Curve sizes spelled in the name itself, across the common
+# notations (secp192r1, prime192v1, nistp192, P-192, p192, sect163r2).
+_EC_BITS_RE = re.compile(
+    r"(?:secp|prime|nistp|sect|p)(112|128|160|163|192|193|224|239|256|384|521)(?!\d)"
+)
+
+
+def _ec_bits_from_name(n: str) -> int:
+    m = _EC_BITS_RE.search(n)
+    return int(m.group(1)) if m else 0
+
+
 def _ec_verdict(n: str, toks: set[str], key_size: int) -> Verdict:
     if (
         any(s in n for s in _EC_ACCEPT_SUBSTRINGS)
@@ -192,7 +205,8 @@ def _ec_verdict(n: str, toks: set[str], key_size: int) -> Verdict:
         or toks & _EC_ACCEPT_TOKENS
     ):
         return Verdict("acceptable", "NIST P-384/P-521 (CNSA 1.0)")
-    if any(s in n for s in _DEPRECATED_CURVES):
+    bits = _ec_bits_from_name(n)
+    if (bits and bits < 224) or any(s in n for s in _DEPRECATED_CURVES):
         return Verdict("deprecated", "sub-224-bit EC curve")
     if key_size and key_size < 224:
         return Verdict("deprecated", f"EC key size {key_size} < 224")
@@ -273,7 +287,10 @@ def _classify(name: str, key_size: int = 0) -> Verdict:
         return _ec_verdict(n, toks, key_size)
     if any(s in n for s in _DH_INDICATORS):
         return _dh_verdict(n)
-    if "dsa" in n or "dss" in n:
+    # Token-anchored like the LMS/SM checks: "dsa" as a substring also
+    # hits unrelated names such as CDSA. ECDSA tokens are EC, handled
+    # above, and never start with dsa.
+    if any(t.startswith(("dsa", "dss")) for t in toks):
         return Verdict("flagged", "DSA is non-compliant")
 
     if n in _ACCEPTABLE_PROTOCOLS:

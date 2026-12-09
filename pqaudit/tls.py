@@ -151,8 +151,16 @@ def fetch_cert(host: str, port: int) -> tuple[str, str]:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        with socket.create_connection((host, port), timeout=PROBE_TIMEOUT) as sock:
-            with ctx.wrap_socket(sock, server_hostname=host) as ss:
+        bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        # Same rule as _s_client: SNI carries a DNS hostname, never an
+        # IP literal. Some servers reject an IP in server_name.
+        try:
+            ipaddress.ip_address(bare)
+            sni = None
+        except ValueError:
+            sni = bare
+        with socket.create_connection((bare, port), timeout=PROBE_TIMEOUT) as sock:
+            with ctx.wrap_socket(sock, server_hostname=sni) as ss:
                 der = ss.getpeercert(binary_form=True)
         if not der:
             return "", "no peer cert"

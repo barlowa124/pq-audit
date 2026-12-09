@@ -22,7 +22,6 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import Encoding
 
 from . import cert as certmod
-from . import pki
 from . import policy
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".hg", ".svn"}
@@ -223,7 +222,8 @@ def _primitive_for(name: str) -> str:
         return "signature"
     if any(s in n for s in ("x25519", "x448", "ecdh", "diffiehellman", "ffdhe")):
         return "key-agree"
-    if any(s in n for s in ("sha256", "sha384", "sha512", "sha3", "md5", "sha1")):
+    if any(s in n for s in ("sha256", "sha384", "sha512", "sha3", "shake",
+                            "kmac", "md5", "sha1")):
         return "hash"
     if any(s in n for s in ("hkdf", "pbkdf", "argon2", "scrypt", "bcrypt")):
         return "kdf"
@@ -475,7 +475,12 @@ def _iter_files(root: Path):
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         for fn in filenames:
-            yield Path(dirpath) / fn
+            p = Path(dirpath) / fn
+            # Regular files only. A FIFO or device node with a
+            # crypto-looking suffix would block the walk forever on
+            # read, and a broken symlink stats as nothing.
+            if p.is_file():
+                yield p
 
 
 def _looks_like_pem_cert(data: bytes) -> bool:
@@ -524,11 +529,37 @@ def _certificate_asset(path: Path, cert: x509.Certificate, items: list) -> Asset
                  props, findings)
 
 
-def _cert_assets(path: Path, data: bytes, items: list) -> list[Asset]:
-    try:
-        certs = pki.load_pem_certs(data)
-    except (pki.ChainError, ValueError):
-        return []
+def _cert_assets(path: Path, data: bytes, items: list,
+                 errors: list | None = None) -> list[Asset]:
+    # Salvage per block: one corrupt PEM block must not discard the
+    # valid certificates around it. (pki.load_pem_certs stays strict
+    # for chain validation, where a dropped block matters.)
+    certs: list[x509.Certificate] = []
+    if b"BEGIN CERTIFICATE" in data:
+        rest = data
+        while True:
+            start = rest.find(b"-----BEGIN CERTIFICATE-----")
+            if start == -1:
+                break
+            end = rest.find(b"-----END CERTIFICATE-----", start)
+            if end == -1:
+                if errors is not None:
+                    errors.append(
+                        f"{path}: unterminated PEM certificate block")
+                break
+            end += len(b"-----END CERTIFICATE-----")
+            try:
+                certs.append(x509.load_pem_x509_certificate(rest[start:end]))
+            except ValueError:
+                if errors is not None:
+                    errors.append(
+                        f"{path}: unparseable PEM certificate block skipped")
+            rest = rest[end:]
+    else:
+        try:
+            certs.append(x509.load_der_x509_certificate(data))
+        except ValueError:
+            return []
     return [_certificate_asset(path, cert, items) for cert in certs]
 
 
@@ -721,9 +752,19 @@ def _config_asset(path: Path, items: list,
     if ciphers:
         props["cipher-suites"] = ",".join(ciphers[:64])
         for c in ciphers:
-            if c.upper() not in _CIPHER_MACROS:
+            # OpenSSL cipher-string operators: "!"/"-" remove a cipher
+            # from the set instead of enabling it, and "@SECLEVEL=n"
+            # is a directive. Neither is an enabled algorithm.
+            if (
+                c.upper() not in _CIPHER_MACROS
+                and not c.startswith(("!", "-"))
+                and not c.upper().startswith("@SECLEVEL")
+            ):
                 judged.append((c, 0, policy.classify(c)))
-    weak = sorted({c for c in ciphers if _WEAK_CIPHER_RE.search(c)})
+    weak = sorted({
+        c for c in ciphers
+        if not c.startswith(("!", "-")) and _WEAK_CIPHER_RE.search(c)
+    })
     if weak:
         findings.append(_finding(
             "CBOM-WEAK-CIPHER", "medium",
@@ -997,7 +1038,7 @@ def inventory(root: str | Path) -> InventoryReport:
         assets: list[Asset] = []
         asset = None
         if kind in ("cert-or-key", "key-sniff", "cert-sniff"):
-            assets.extend(_cert_assets(path, data, items))
+            assets.extend(_cert_assets(path, data, items, rep.errors))
             if _looks_like_private_key(data):
                 key_asset = _key_asset(path, data, items)
                 if key_asset is not None:
