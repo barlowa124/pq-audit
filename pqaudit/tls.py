@@ -81,6 +81,13 @@ def _s_client(host: str, port: int, extra: list[str]) -> tuple[str, str, int]:
         return "", str(exc), -1
 
 
+def _normalize_group_value(value: str) -> str:
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    if len(parts) >= 2 and parts[0].upper() in {"ECDH", "DH"}:
+        return parts[1]
+    return parts[0] if parts else ""
+
+
 def _parse_brief(out: str, err: str) -> ProbeResult:
     res = ProbeResult(ok=False)
     text = out + "\n" + err
@@ -92,9 +99,9 @@ def _parse_brief(out: str, err: str) -> ProbeResult:
         res.cipher = m.group(1)
     m = re.search(r"Negotiated\s+TLS1\.3\s+group\s*:\s*([^,\n]+)", text, re.IGNORECASE)
     if not m:
-        m = re.search(r"(?:Peer|Server) Temp Key\s*:\s*([^,\n]+)", text, re.IGNORECASE)
+        m = re.search(r"(?:Peer|Server) Temp Key\s*:\s*([^\n]+)", text, re.IGNORECASE)
     if m:
-        res.group = m.group(1).strip()
+        res.group = _normalize_group_value(m.group(1).strip())
     m = re.search(r"Verification(?:\s+error)?\s*:\s*([^\n]+)", text, re.IGNORECASE)
     if m:
         res.verify = m.group(1).strip()

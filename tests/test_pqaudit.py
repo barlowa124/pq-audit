@@ -228,6 +228,18 @@ class TestParseBrief:
         assert res.group == "X25519"
         assert res.verify == "self-signed certificate"
 
+    def test_openssl3_ecdh_temp_key_output(self):
+        out = (
+            "CONNECTION ESTABLISHED\n"
+            "Protocol version: TLSv1.3\n"
+            "Ciphersuite: TLS_AES_256_GCM_SHA384\n"
+            "Verification: OK\n"
+            "Peer Temp Key: ECDH, prime256v1, 256 bits\n"
+            "DONE\n"
+        )
+        res = tlsmod._parse_brief(out, "")
+        assert res.group == "prime256v1"
+
 
 @pytest.fixture(scope="module")
 def tls_server(tmp_path_factory):
