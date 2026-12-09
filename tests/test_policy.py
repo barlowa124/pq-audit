@@ -60,7 +60,10 @@ class TestDeprecatedAlgorithms:
         ("3des-cbc", 0), ("DES-CBC3-SHA", 0),
         ("RC4-SHA", 0), ("NULL-SHA", 0),
         ("TLSv1.0", 0), ("TLSv1.1", 0), ("SSLv3", 0), ("SSLv2", 0),
+        ("TLS1.0", 0), ("TLS1.1", 0), ("tls1_0", 0), ("SSLv23", 0),
         ("AES256-SHA", 0), ("CAMELLIA128-SHA", 0),
+        ("P-192", 0), ("P-160", 0), ("EC-P128", 0), ("nistp160", 0),
+        ("p112", 0),
     ])
     def test_deprecated(self, name, size):
         assert cat(name, size) == "deprecated"
@@ -86,6 +89,8 @@ class TestAcceptableAlgorithms:
         ("CAMELLIA128-SHA256", 0), ("ARIA128-GCM", 0),
         ("hmac-sha2-256", 0), ("hmac-sha2-512", 0),
         ("sha256", 0), ("sha384", 0), ("sha512", 0), ("sha3-256", 0),
+        ("SHAKE128", 0), ("SHAKE256", 0), ("cSHAKE128", 0),
+        ("KMAC128", 0), ("KMAC256", 0),
         ("hkdf-sha256", 0), ("argon2id", 0), ("pbkdf2", 0),
         ("TLSv1.2", 0), ("TLSv1.3", 0), ("DTLSv1.2", 0),
     ])
@@ -96,7 +101,7 @@ class TestAcceptableAlgorithms:
 class TestUnknown:
     @pytest.mark.parametrize("name", [
         "", "  ", "some-custom-thing", "FOOBAR-123",
-        "ec", "kex-custom",
+        "ec", "kex-custom", "CDSA",
     ])
     def test_unknown(self, name):
         assert cat(name) == "unknown"
