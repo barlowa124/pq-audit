@@ -276,7 +276,10 @@ def _algorithm_component(item: dict, source_paths: list[str]) -> dict:
             crypto["algorithmProperties"] = alg_props
     return {
         "type": "cryptographic-asset",
-        "bom-ref": _bom_ref("crypto/algorithm", name),
+        "bom-ref": _bom_ref(
+            "crypto/algorithm", name, item.get("key_size", 0),
+            item["category"], item["cnsa_status"],
+        ),
         "name": name,
         "cryptoProperties": crypto,
         "properties": [
@@ -339,15 +342,23 @@ class InventoryReport:
 
     def to_dict(self) -> dict:
         components = [_file_component(a) for a in self.assets]
-        by_algorithm: dict[str, dict] = {}
-        sources: dict[str, list[str]] = {}
+        by_algorithm: dict[tuple, dict] = {}
+        sources: dict[tuple, list[str]] = {}
         for item in self.compliance_items:
-            key = item["algorithm"].lower()
+            # RSA-2048 and RSA-3072 share a display name but carry
+            # different verdicts. Key components by parameter set and
+            # verdict so downstream consumers do not see only one.
+            key = (
+                item["algorithm"].lower(),
+                item.get("key_size", 0),
+                item["category"],
+                item["cnsa_status"],
+            )
             by_algorithm.setdefault(key, item)
             sources.setdefault(key, [])
             if item["path"] not in sources[key]:
                 sources[key].append(item["path"])
-        for key in sorted(by_algorithm):
+        for key in sorted(by_algorithm, key=str):
             components.append(
                 _algorithm_component(by_algorithm[key], sources[key])
             )
@@ -413,10 +424,11 @@ def _flush_policy(path, judged, items, findings, skip=frozenset(),
     or whole categories suppressed by the caller.
     """
     by_cat: dict[str, list[str]] = {}
-    for algo, _size, verdict in judged:
+    for algo, size, verdict in judged:
         items.append({
             "path": str(path),
             "algorithm": algo,
+            "key_size": size,
             "category": verdict.category,
             "reason": verdict.reason,
             "cnsa_status": verdict.cnsa_status,
@@ -521,10 +533,12 @@ def _pq_status(key_algorithm: str) -> str:
 
 
 def _read_str(buf: bytes, off: int) -> tuple[bytes, int]:
-    if off + 4 > len(buf):
+    if off < 0 or off + 4 > len(buf):
         raise ValueError("truncated")
     (n,) = int.from_bytes(buf[off:off + 4], "big"),
     off += 4
+    if off + n > len(buf):
+        raise ValueError("truncated")
     return buf[off:off + n], off + n
 
 
@@ -554,6 +568,8 @@ def _openssh_key_asset(path: Path, data: bytes,
         cipher, off = _read_str(blob, off)
         _kdf, off = _read_str(blob, off)
         _kdfopts, off = _read_str(blob, off)
+        if off + 4 > len(blob):
+            raise ValueError("truncated")
         (nkeys,) = int.from_bytes(blob[off:off + 4], "big"),
         off += 4
         pub, off = _read_str(blob, off)
@@ -599,8 +615,10 @@ def _key_asset(path: Path, data: bytes, items: list) -> Asset | None:
         judged = [("(encrypted)", 0, policy.Verdict("unknown", "passphrase-encrypted key"))]
         items.append({
             "path": str(path), "algorithm": "(encrypted)",
+            "key_size": 0,
             "category": "unknown",
             "reason": "passphrase-encrypted key",
+            "cnsa_status": "unknown",
         })
         props = {"asset_type": "private-key", "encrypted": "true",
                  "pq-status": "unknown", "compliance": "unknown"}
@@ -946,13 +964,13 @@ def inventory(root: str | Path) -> InventoryReport:
                 kind = "cert-sniff"
             else:
                 continue
+        if kind in text_kinds and size > MAX_TEXT_BYTES:
+            continue
         rep.files_scanned += 1
         if kind == "binary":
             asset = _binary_asset(path)
             rep.assets.append(asset)
             rep.findings.extend(asset.findings)
-            continue
-        if kind in text_kinds and size > MAX_TEXT_BYTES:
             continue
         try:
             data = path.read_bytes()

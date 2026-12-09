@@ -146,3 +146,17 @@ class TestReasons:
         # ECDHE-RSA cipher names carry no key size; the RSA branch
         # must not fire on cipher-suite strings.
         assert cat("ECDHE-RSA-AES256-GCM-SHA384") == "acceptable"
+
+
+class TestTokenBoundaries:
+    def test_substring_false_positives(self):
+        # "lms" inside ordinary words is not LMS, and "sm2" inside
+        # wasm2 is not an SM2 algorithm.
+        for name in ("FILMS-CIPHER", "helmstream", "wasm2-cipher"):
+            assert cat(name) != "pqc"
+            assert cat(name) != "flagged"
+
+    def test_short_pq_scheme_names_still_match(self):
+        for name in ("LMS-SHA256_10_256", "XMSS-SHA2_10_256",
+                     "BIKE-L1", "HQC-128", "MAYO-1"):
+            assert cat(name) == "pqc", name

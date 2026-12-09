@@ -8,6 +8,7 @@ loading and trust-store assembly.
 from __future__ import annotations
 
 import datetime as dt
+import ipaddress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -42,7 +43,7 @@ def load_pem_certs(data: bytes) -> list[x509.Certificate]:
                 break
             end = rest.find(b"-----END CERTIFICATE-----", start)
             if end == -1:
-                break
+                raise ChainError("unterminated PEM certificate block")
             end += len(b"-----END CERTIFICATE-----")
             block = rest[start:end]
             certs.append(x509.load_pem_x509_certificate(block))
@@ -114,7 +115,10 @@ def _subject_for(
     cert: x509.Certificate, name: str | None
 ) -> verification.Subject:
     if name:
-        return verification.DNSName(name)
+        try:
+            return verification.IPAddress(ipaddress.ip_address(name))
+        except ValueError:
+            return verification.DNSName(name)
     try:
         san = cert.extensions.get_extension_for_class(
             x509.SubjectAlternativeName
@@ -122,13 +126,19 @@ def _subject_for(
         dns = san.get_values_for_type(x509.DNSName)
         if dns:
             return verification.DNSName(dns[0])
+        ips = san.get_values_for_type(x509.IPAddress)
+        if ips:
+            return verification.IPAddress(ips[0])
     except x509.ExtensionNotFound:
         pass
     cn = cert.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
     if cn:
-        return verification.DNSName(cn[0].value)
+        try:
+            return verification.IPAddress(ipaddress.ip_address(cn[0].value))
+        except ValueError:
+            return verification.DNSName(cn[0].value)
     raise ChainError(
-        "leaf has no DNS SAN or CN; pass --name to set expected name"
+        "leaf has no DNS/IP SAN or CN; pass --name to set expected name"
     )
 
 

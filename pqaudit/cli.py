@@ -42,9 +42,25 @@ def _print_report(rep) -> None:
         print(f"  [error ] {e}", file=sys.stderr)
 
 
+def _write_json_file(path: str, payload, lines: bool = False) -> bool:
+    try:
+        with open(path, "w") as fh:
+            if lines:
+                for row in payload:
+                    fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+            else:
+                json.dump(payload, fh, indent=2)
+    except OSError as exc:
+        print(f"error: cannot write {path}: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
 def _validate_host_port(host: str, port: int | None, target: str) -> None:
     if not host or not host.strip():
         raise ValueError(f"empty host in {target!r}")
+    if host.startswith("-"):
+        raise ValueError(f"host must not start with '-' in {target!r}")
     if any(ch.isspace() for ch in host):
         raise ValueError(f"whitespace in host in {target!r}")
     if port is not None and not 1 <= port <= 65535:
@@ -156,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument(
         "--name",
         default=None,
-        help="expected server DNS name (default: first SAN)",
+        help="expected server DNS name or IP literal (default: first SAN)",
     )
     sp.add_argument(
         "--client", action="store_true", help="validate as client auth"
@@ -196,17 +212,26 @@ def main(argv: list[str] | None = None) -> int:
             ],
         }
         if args.json:
-            with open(args.json, "w") as fh:
-                json.dump(payload, fh, indent=2)
+            if not _write_json_file(args.json, payload):
+                return 2
         else:
             print(json.dumps(payload, indent=2))
         high = any(f.severity == "high" for f in info.findings)
         return 1 if high else 0
 
     if args.cmd == "inventory":
+        from pathlib import Path as _Path
+
+        if not _Path(args.root).is_dir():
+            print(f"error: not a directory: {args.root}", file=sys.stderr)
+            return 2
         rep = cbom.inventory(args.root)
         if args.json:
-            cbom.write_cbom(rep, args.json)
+            try:
+                cbom.write_cbom(rep, args.json)
+            except OSError as exc:
+                print(f"error: cannot write {args.json}: {exc}", file=sys.stderr)
+                return 2
         else:
             print(f"root: {rep.root}  files: {rep.files_scanned}  "
                   f"assets: {len(rep.assets)}")
@@ -262,8 +287,8 @@ def main(argv: list[str] | None = None) -> int:
             "error": res.error,
         }
         if args.json:
-            with open(args.json, "w") as fh:
-                json.dump(payload, fh, indent=2)
+            if not _write_json_file(args.json, payload):
+                return 2
         else:
             print(json.dumps(payload, indent=2))
         return 0 if res.ok else 1
@@ -293,12 +318,13 @@ def main(argv: list[str] | None = None) -> int:
         port = args.port or inline_port or 443
         reports.append(scan_target(host, port, do_probe=not args.no_probe))
     if args.json:
-        with open(args.json, "w") as fh:
-            if args.watchlist:
-                for rep in reports:
-                    fh.write(json.dumps(rep.to_dict(), separators=(",", ":")) + "\n")
-            else:
-                json.dump(reports[0].to_dict(), fh, indent=2)
+        if args.watchlist:
+            if not _write_json_file(
+                args.json, [rep.to_dict() for rep in reports], lines=True
+            ):
+                return 2
+        elif not _write_json_file(args.json, reports[0].to_dict()):
+            return 2
     else:
         for index, rep in enumerate(reports):
             if index:

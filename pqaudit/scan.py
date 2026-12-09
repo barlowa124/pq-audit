@@ -187,8 +187,14 @@ def analyze_protocols(protocols: dict, groups: dict) -> list[dict]:
     return findings
 
 
+def format_target(host: str, port: int) -> str:
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
 def scan_target(host: str, port: int = 443, do_probe: bool = True) -> ScanReport:
-    rep = ScanReport(target=f"{host}:{port}")
+    rep = ScanReport(target=format_target(host, port))
     if not do_probe:
         rep.errors.append("probe disabled")
         return rep

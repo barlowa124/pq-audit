@@ -62,10 +62,17 @@ class TlsReport:
     cert_error: str = ""
 
 
+def _connect_arg(host: str, port: int) -> str:
+    # openssl expects bracketed IPv6 literals in host:port form.
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
 def _s_client(host: str, port: int, extra: list[str]) -> tuple[str, str, int]:
     cmd = [
         OPENSSL, "s_client",
-        "-connect", f"{host}:{port}",
+        "-connect", _connect_arg(host, port),
         "-servername", host,
         "-brief",
         *extra,
@@ -105,10 +112,23 @@ def _parse_brief(out: str, err: str) -> ProbeResult:
     m = re.search(r"Verification(?:\s+error)?\s*:\s*([^\n]+)", text, re.IGNORECASE)
     if m:
         res.verify = m.group(1).strip()
-    if "CONNECTION ESTABLISHED" in text or "Verification: OK" in text or res.protocol:
+    low = text.lower()
+    failed = (
+        "handshake failure" in low
+        or "handshake_failure" in low
+        or "no protocols available" in low
+        or "wrong version number" in low
+        or "alert protocol version" in low
+        or "tlsv1 alert" in low
+    )
+    if "CONNECTION ESTABLISHED" in text and not failed:
         res.ok = True
-    elif "handshake failure" in text.lower() or "no protocols available" in text.lower() or "wrong version number" in text.lower():
+    elif failed:
         res.error = "handshake rejected"
+    elif res.protocol and res.cipher:
+        # Older -brief output may omit CONNECTION ESTABLISHED. A
+        # protocol line alone is not proof of a completed handshake.
+        res.ok = True
     else:
         res.error = (err.strip().splitlines() or ["unknown"])[-1][:160]
     return res
