@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import (
     dsa,
@@ -114,7 +114,10 @@ def inspect_pem(pem: str) -> CertInfo:
 
 def _self_signature_verifies(cert: x509.Certificate) -> bool:
     """Verify the certificate signature with its own subject public key."""
-    pub = cert.public_key()
+    try:
+        pub = cert.public_key()
+    except Exception:  # noqa: BLE001 - unsupported key OID
+        return False
     try:
         if isinstance(pub, rsa.RSAPublicKey):
             hash_alg = cert.signature_hash_algorithm
@@ -149,7 +152,7 @@ def _self_signature_verifies(cert: x509.Certificate) -> bool:
             pub.verify(cert.signature, cert.tbs_certificate_bytes)
         else:
             return False
-    except (InvalidSignature, TypeError, ValueError):
+    except (InvalidSignature, TypeError, ValueError, UnsupportedAlgorithm):
         return False
     return True
 
@@ -176,7 +179,9 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
             str(ip)
             for ip in san.get_values_for_type(x509.IPAddress)
         ]
-    except x509.ExtensionNotFound:
+    except (x509.ExtensionNotFound, x509.DuplicateExtension):
+        # Duplicate extensions occur in malformed real-world certs;
+        # treat the value as unavailable instead of crashing.
         pass
 
     try:
@@ -184,7 +189,9 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
             x509.BasicConstraints
         )
         info.is_ca = bool(bc.value.ca)
-    except x509.ExtensionNotFound:
+    except (x509.ExtensionNotFound, x509.DuplicateExtension):
+        # Duplicate extensions occur in malformed real-world certs;
+        # treat the value as unavailable instead of crashing.
         pass
 
     try:
@@ -197,7 +204,9 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
             for a in _KEY_USAGE_ATTRS[7:]:
                 if getattr(ku, a, False):
                     info.key_usage.append(a)
-    except x509.ExtensionNotFound:
+    except (x509.ExtensionNotFound, x509.DuplicateExtension):
+        # Duplicate extensions occur in malformed real-world certs;
+        # treat the value as unavailable instead of crashing.
         pass
 
     try:
@@ -207,7 +216,9 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
         info.extended_key_usage = [
             getattr(o, "_name", str(o)) for o in eku
         ]
-    except x509.ExtensionNotFound:
+    except (x509.ExtensionNotFound, x509.DuplicateExtension):
+        # Duplicate extensions occur in malformed real-world certs;
+        # treat the value as unavailable instead of crashing.
         pass
 
     try:
@@ -222,7 +233,9 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
         if nc.excluded_subtrees:
             parts.append(f"excluded={len(nc.excluded_subtrees)}")
         info.name_constraints = ",".join(parts)
-    except x509.ExtensionNotFound:
+    except (x509.ExtensionNotFound, x509.DuplicateExtension):
+        # Duplicate extensions occur in malformed real-world certs;
+        # treat the value as unavailable instead of crashing.
         pass
 
     sig_oid = str(cert.signature_algorithm_oid)
@@ -233,14 +246,19 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
         if "ml-dsa" in low or "slh-dsa" in low:
             info.pqc_signature = name
 
-    pub = cert.public_key()
+    try:
+        pub = cert.public_key()
+    except Exception:  # noqa: BLE001 - unsupported key OID
+        pub = None
     key_oid = str(getattr(cert, "public_key_algorithm_oid", ""))
     if key_oid in _PQC_KEY_OIDS:
         info.pqc_key = _PQC_KEY_OIDS[key_oid]
     elif key_oid in _PQC_SIG_OIDS:
         info.pqc_key = _PQC_SIG_OIDS[key_oid]
-    pub_type = type(pub).__name__
-    if isinstance(pub, rsa.RSAPublicKey):
+    pub_type = type(pub).__name__ if pub is not None else ""
+    if pub is None:
+        info.key_algorithm = key_oid or "unknown"
+    elif isinstance(pub, rsa.RSAPublicKey):
         info.key_algorithm = "RSA"
         info.key_size = pub.key_size
     elif isinstance(pub, ec.EllipticCurvePublicKey):

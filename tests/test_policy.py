@@ -160,3 +160,33 @@ class TestTokenBoundaries:
         for name in ("LMS-SHA256_10_256", "XMSS-SHA2_10_256",
                      "BIKE-L1", "HQC-128", "MAYO-1"):
             assert cat(name) == "pqc", name
+
+
+class TestFifthPassRegressions:
+    @pytest.mark.parametrize("name", [
+        "RC4", "RC2-CBC", "IDEA-CBC", "BLOWFISH-CBC", "CAST5-CBC",
+        "BF-CBC", "ThreeDES",
+    ])
+    def test_broken_ciphers_are_deprecated(self, name):
+        # The cipher-suite path used to short-circuit these to
+        # "acceptable" (via the CBC mode token) or "unknown".
+        assert cat(name) == "deprecated", name
+
+    def test_rsa_size_in_name(self):
+        assert cat("RSA-4096") == "acceptable"
+        assert policy.classify("RSA-4096").cnsa_status == "cnsa1-approved"
+        assert cat("RSA4096") == "acceptable"
+        assert cat("RSA-1024") == "deprecated"
+
+    def test_rsa_sig_scheme_is_not_a_key_size(self):
+        assert cat("rsa-sha2-512") == "flagged"
+
+    def test_rsa_cipher_suite_cnsa_status_not_unknown(self):
+        v = policy.classify("ECDHE-RSA-AES256-SHA384")
+        assert v.category == "acceptable"
+        assert v.cnsa_status == "not-cnsa-listed"
+
+    def test_openssl_p256_hybrid_alias(self):
+        v = policy.classify("P256MLKEM768")
+        assert v.category == "pqc"
+        assert v.cnsa_status == "rfc10024-hybrid"

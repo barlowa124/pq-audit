@@ -484,3 +484,63 @@ class TestFourthPassRegressions:
         cp.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
         out = tmp_path / "nope" / "out.json"
         assert main(["cert", str(cp), "--json", str(out)]) == 2
+
+
+class TestFifthPassRegressions:
+    def test_duplicate_extension_does_not_crash(self, monkeypatch):
+        _key, cert = _make_cert()
+        real_get = cert.extensions.get_extension_for_class
+
+        def dup_get(self, cls, *args, **kwargs):
+            if cls is x509.SubjectAlternativeName:
+                raise x509.DuplicateExtension(
+                    "duplicate", x509.OID_SUBJECT_ALTERNATIVE_NAME)
+            return real_get(cls)
+
+        monkeypatch.setattr(
+            type(cert.extensions), "get_extension_for_class", dup_get)
+        info = certmod.inspect_cert(cert)
+        assert info.san_dns == []
+
+    def test_unsupported_public_key_does_not_crash(self, monkeypatch):
+        from cryptography.exceptions import UnsupportedAlgorithm
+
+        _key, cert = _make_cert()
+
+        def boom(self):
+            raise UnsupportedAlgorithm("unknown key OID")
+
+        monkeypatch.setattr(type(cert), "public_key", boom)
+        info = certmod.inspect_cert(cert)
+        assert info.key_algorithm != ""
+        assert info.days_left is not None
+
+    @pytest.mark.parametrize("err", [
+        "error: sslv3 alert no shared cipher",
+        "error: sslv3 alert decrypt error",
+        "error: sslv3 alert peer did not return a certificate",
+    ])
+    def test_alert_failures_are_not_success(self, err):
+        out = "Protocol  : TLSv1.3\nCipher    : TLS_AES_256_GCM_SHA384\n"
+        res = tlsmod._parse_brief(out, err)
+        assert not res.ok
+
+    def test_no_sni_for_ip_literals(self, monkeypatch):
+        seen = []
+
+        class FakeProc:
+            stdout = ""
+            stderr = ""
+            returncode = 1
+
+        def fake_run(cmd, **kwargs):
+            seen.append(cmd)
+            return FakeProc()
+
+        monkeypatch.setattr(tlsmod.subprocess, "run", fake_run)
+        tlsmod._s_client("127.0.0.1", 443, [])
+        tlsmod._s_client("::1", 443, [])
+        tlsmod._s_client("example.com", 443, [])
+        assert "-servername" not in seen[0]
+        assert "-servername" not in seen[1]
+        assert "-servername" in seen[2]

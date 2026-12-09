@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import socket
 import ssl
@@ -70,13 +71,16 @@ def _connect_arg(host: str, port: int) -> str:
 
 
 def _s_client(host: str, port: int, extra: list[str]) -> tuple[str, str, int]:
-    cmd = [
-        OPENSSL, "s_client",
-        "-connect", _connect_arg(host, port),
-        "-servername", host,
-        "-brief",
-        *extra,
-    ]
+    cmd = [OPENSSL, "s_client", "-connect", _connect_arg(host, port)]
+    # SNI carries a DNS hostname. Sending an IP literal as server_name
+    # makes some servers reject the ClientHello or select a vhost cert;
+    # the Python fetch path likewise sends no SNI for IP endpoints.
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        ipaddress.ip_address(bare)
+    except ValueError:
+        cmd += ["-servername", host]
+    cmd += ["-brief", *extra]
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT
@@ -120,6 +124,13 @@ def _parse_brief(out: str, err: str) -> ProbeResult:
         or "wrong version number" in low
         or "alert protocol version" in low
         or "tlsv1 alert" in low
+        or "sslv3 alert" in low
+        or "ssl alert" in low
+        or "alert number" in low
+        or "no shared cipher" in low
+        or "peer did not return a certificate" in low
+        or "decrypt error" in low
+        or "unsupported protocol" in low
     )
     if "CONNECTION ESTABLISHED" in text and not failed:
         res.ok = True
