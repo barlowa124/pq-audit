@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import socket
 import subprocess
 import time
+import tomllib
+from pathlib import Path
 
 import pytest
 from cryptography import x509
@@ -14,6 +17,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
+import pqaudit
 from pqaudit import cert as certmod
 from pqaudit import scan as scanmod
 from pqaudit import tls as tlsmod
@@ -318,6 +322,115 @@ class TestScan:
         rules = {f["rule"] for f in findings}
         assert "TLS-DEPRECATED-PROTOCOL" in rules
         assert "TLS-PQC-READY" in rules
+
+
+class TestEvidenceModel:
+    def test_package_version_matches_project_metadata(self):
+        data = tomllib.loads(
+            (Path(__file__).parents[1] / "pyproject.toml").read_text()
+        )
+        assert pqaudit.__version__ == data["project"]["version"]
+
+    def test_cert_fingerprints_are_reported(self):
+        _key, cert = _make_cert(ca=True)
+        info = certmod.inspect_cert(cert)
+        expected_cert = hashlib.sha256(
+            cert.public_bytes(serialization.Encoding.DER)
+        ).hexdigest()
+        expected_key = hashlib.sha256(
+            cert.public_key().public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        ).hexdigest()
+        assert info.fingerprint_sha256 == expected_cert
+        assert info.public_key_sha256 == expected_key
+
+    def test_scan_cert_includes_fingerprints(self):
+        _key, cert = _make_san_cert(
+            "www.good.example", ["www.good.example"]
+        )
+        pem = cert.public_bytes(serialization.Encoding.PEM).decode()
+        cert_dict, _findings = scanmod.scan_cert_pem(
+            pem, "www.good.example:443"
+        )
+        assert cert_dict["fingerprint_sha256"] == hashlib.sha256(
+            cert.public_bytes(serialization.Encoding.DER)
+        ).hexdigest()
+        assert cert_dict["public_key_sha256"]
+
+    def test_cert_json_includes_fingerprints(self, tmp_path):
+        _key, cert = _make_cert(ca=True)
+        cp = tmp_path / "ok.pem"
+        cp.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        out = tmp_path / "cert.json"
+        assert main(["cert", str(cp), "--json", str(out)]) == 0
+        payload = json.loads(out.read_text())
+        assert payload["fingerprint_sha256"] == hashlib.sha256(
+            cert.public_bytes(serialization.Encoding.DER)
+        ).hexdigest()
+        assert payload["public_key_sha256"]
+
+    def test_scan_report_evidence_envelope_no_probe(self):
+        rep = scanmod.scan_target(
+            "example.com", 8443, do_probe=False, input_target="example.com"
+        )
+        data = rep.to_dict()
+        assert data["target"] == "example.com:8443"
+        assert data["schema_version"] == 1
+        assert data["observed_at"].endswith("Z")
+        assert data["target_evidence"] == {
+            "input": "example.com",
+            "host": "example.com",
+            "port": 8443,
+            "resolved_addresses": [],
+            "connected_address": "",
+        }
+        scanner = data["scanner"]
+        assert scanner["pqaudit_version"] == pqaudit.__version__
+        assert scanner["python_version"]
+        assert "openssl_version" in scanner
+        assert "openssl_supported_groups" in scanner
+        evidence = data["evidence"]
+        assert "protocols" in evidence["observed"]
+        assert "findings" in evidence["inferred"]
+        assert "implementation-correctness" in evidence["not_assessed"]
+        assert "production-traffic-share" in evidence["not_assessed"]
+
+    def test_scanner_metadata_uses_openssl_capabilities(self, monkeypatch):
+        monkeypatch.setattr(
+            tlsmod, "openssl_version", lambda: "OpenSSL test 1.0"
+        )
+        monkeypatch.setattr(
+            tlsmod, "local_tls_groups", lambda: ("X25519MLKEM768", "X25519")
+        )
+        meta = scanmod.scanner_metadata()
+        assert meta["openssl_version"] == "OpenSSL test 1.0"
+        assert meta["openssl_supported_groups"] == [
+            "X25519MLKEM768", "X25519"
+        ]
+
+    @pytest.mark.parametrize("err,expected", [
+        ("timeout", "timeout"),
+        ("connect:errno=111, Connection refused", "tcp-connect"),
+        ("getaddrinfo: Name or service not known", "dns-resolution"),
+        ("error: sslv3 alert no shared cipher", "handshake-rejected"),
+        ("error: sslv3 alert peer did not return a certificate", "certificate-unavailable"),
+        ("unexpected output", "inconclusive"),
+    ])
+    def test_probe_failure_classes(self, err, expected):
+        res = tlsmod._parse_brief("", err)
+        assert not res.ok
+        assert res.error_class == expected
+
+    def test_protocol_error_class_is_serialized(self):
+        result = tlsmod.ProbeResult(
+            ok=False, error="refused", error_class="tcp-connect"
+        )
+        rep = scanmod.ScanReport(target="example.com:443")
+        rep.protocols = {"TLS1.3": result}
+        data = rep.to_dict()
+        assert data["protocols"]["TLS1.3"]["error_class"] == "tcp-connect"
 
 
 class TestHostPort:

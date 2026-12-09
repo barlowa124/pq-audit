@@ -16,6 +16,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509 import verification
 
+from . import cert as certmod
+
 CERT_SUFFIXES = {".pem", ".crt", ".cer", ".der"}
 
 
@@ -30,6 +32,10 @@ class ChainResult:
     chain: list[str] = field(default_factory=list)
     depth: int = 0
     error: str = ""
+    leaf_fingerprint_sha256: str = ""
+    leaf_public_key_sha256: str = ""
+    chain_fingerprints_sha256: list[str] = field(default_factory=list)
+    chain_public_key_sha256: list[str] = field(default_factory=list)
 
 
 def load_pem_certs(data: bytes, salvage: bool = False) -> list[x509.Certificate]:
@@ -195,10 +201,20 @@ def verify_chain(
             ok=False,
             subject=leaf.subject.rfc4514_string(),
             error=str(exc),
+            leaf_fingerprint_sha256=certmod.certificate_fingerprint_sha256(leaf),
+            leaf_public_key_sha256=certmod.public_key_fingerprint_sha256(leaf),
         )
     return ChainResult(
         ok=True,
         subject=leaf.subject.rfc4514_string(),
         chain=[c.subject.rfc4514_string() for c in chain],
         depth=len(chain),
+        leaf_fingerprint_sha256=certmod.certificate_fingerprint_sha256(leaf),
+        leaf_public_key_sha256=certmod.public_key_fingerprint_sha256(leaf),
+        chain_fingerprints_sha256=[
+            certmod.certificate_fingerprint_sha256(c) for c in chain
+        ],
+        chain_public_key_sha256=[
+            certmod.public_key_fingerprint_sha256(c) for c in chain
+        ],
     )

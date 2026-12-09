@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import ipaddress
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import (
     dsa,
     ec,
@@ -79,6 +80,8 @@ class Finding:
 class CertInfo:
     subject: str
     issuer: str
+    fingerprint_sha256: str = ""
+    public_key_sha256: str = ""
     san_dns: list[str] = field(default_factory=list)
     san_ips: list[str] = field(default_factory=list)
     not_before: dt.datetime | None = None
@@ -193,10 +196,34 @@ def _self_signature_verifies(cert: x509.Certificate) -> bool:
     return True
 
 
+def certificate_fingerprint_sha256(cert: x509.Certificate) -> str:
+    try:
+        return cert.fingerprint(hashes.SHA256()).hex()
+    except (TypeError, ValueError, UnsupportedAlgorithm):
+        return ""
+
+
+def public_key_fingerprint_sha256(cert: x509.Certificate) -> str:
+    try:
+        pub = cert.public_key()
+    except Exception:  # noqa: BLE001 - unsupported key OID
+        return ""
+    try:
+        der = pub.public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    except (NotImplementedError, TypeError, ValueError):
+        return ""
+    return hashlib.sha256(der).hexdigest()
+
+
 def inspect_cert(cert: x509.Certificate) -> CertInfo:
     info = CertInfo(
         subject=cert.subject.rfc4514_string(),
         issuer=cert.issuer.rfc4514_string(),
+        fingerprint_sha256=certificate_fingerprint_sha256(cert),
+        public_key_sha256=public_key_fingerprint_sha256(cert),
         sig_algorithm=_oid_display(cert.signature_algorithm_oid),
         self_signed=(
             cert.subject == cert.issuer and _self_signature_verifies(cert)

@@ -193,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "subject": info.subject,
             "issuer": info.issuer,
+            "fingerprint_sha256": info.fingerprint_sha256,
+            "public_key_sha256": info.public_key_sha256,
             "san_dns": info.san_dns,
             "san_ips": info.san_ips,
             "days_left": info.days_left,
@@ -286,6 +288,10 @@ def main(argv: list[str] | None = None) -> int:
             "ok": res.ok,
             "depth": res.depth,
             "chain": res.chain,
+            "leaf_fingerprint_sha256": res.leaf_fingerprint_sha256,
+            "leaf_public_key_sha256": res.leaf_public_key_sha256,
+            "chain_fingerprints_sha256": res.chain_fingerprints_sha256,
+            "chain_public_key_sha256": res.chain_public_key_sha256,
             "error": res.error,
         }
         if args.json:
@@ -316,9 +322,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     reports = []
-    for host, inline_port in parsed:
+    for raw_target, (host, inline_port) in zip(raw_targets, parsed):
         port = args.port or inline_port or 443
-        reports.append(scan_target(host, port, do_probe=not args.no_probe))
+        reports.append(
+            scan_target(
+                host,
+                port,
+                do_probe=not args.no_probe,
+                input_target=raw_target,
+            )
+        )
     if args.json:
         if args.watchlist:
             if not _write_json_file(

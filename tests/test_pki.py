@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 
 import pytest
 from cryptography import x509
@@ -118,6 +119,12 @@ class TestChainVerify:
         assert res.ok and res.depth == 3
         assert res.chain[0].startswith("CN=leaf")
         assert res.chain[-1].startswith("CN=root")
+        assert res.leaf_fingerprint_sha256 == hashlib.sha256(
+            leaf.public_bytes(serialization.Encoding.DER)
+        ).hexdigest()
+        assert len(res.chain_fingerprints_sha256) == len(res.chain)
+        assert len(res.chain_public_key_sha256) == len(res.chain)
+        assert all(res.chain_public_key_sha256)
 
     def test_untrusted_root(self):
         _, _, inter, _, leaf = self._fixture()

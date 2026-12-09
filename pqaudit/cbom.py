@@ -520,6 +520,7 @@ def _certificate_asset(path: Path, cert: x509.Certificate, items: list) -> Asset
         "subject": info.subject,
         "issuer": info.issuer,
         "fingerprint-sha256": fp,
+        "public-key-fingerprint-sha256": info.public_key_sha256,
         "algorithm": info.key_algorithm,
         "key-size": str(info.key_size),
         "signature-algorithm": info.sig_algorithm,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
 import socket
@@ -45,6 +46,40 @@ _GROUP_ALIASES = {
 }
 
 
+@functools.lru_cache(maxsize=1)
+def openssl_version() -> str:
+    try:
+        proc = subprocess.run(
+            [OPENSSL, "version"], capture_output=True, text=True, timeout=3
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+@functools.lru_cache(maxsize=1)
+def local_tls_groups() -> tuple[str, ...]:
+    try:
+        proc = subprocess.run(
+            [OPENSSL, "list", "-tls-groups"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    if proc.returncode != 0:
+        return ()
+    return tuple(
+        part.strip().split(":", 1)[0]
+        for line in proc.stdout.splitlines()
+        for part in line.split(":")
+        if part.strip()
+    )
+
+
 @dataclass
 class ProbeResult:
     ok: bool
@@ -53,6 +88,7 @@ class ProbeResult:
     group: str = ""
     verify: str = ""
     error: str = ""
+    error_class: str = ""
 
 
 @dataclass
@@ -63,6 +99,14 @@ class TlsReport:
     groups: dict[str, bool] = field(default_factory=dict)
     cert_pem: str = ""
     cert_error: str = ""
+    connected_address: str = ""
+
+
+@dataclass
+class CertFetchResult:
+    pem: str = ""
+    error: str = ""
+    connected_address: str = ""
 
 
 def _connect_arg(host: str, port: int) -> str:
@@ -103,6 +147,34 @@ def _normalize_group_value(value: str) -> str:
         # count as a group would poison the group-name check.
         return ""
     return parts[0] if parts else ""
+
+
+def _classify_failure(text: str, err: str, handshake_failed: bool) -> str:
+    low = (text + "\n" + err).lower()
+    err_low = err.strip().lower()
+    if err_low == "timeout" or "timed out" in low or "errno=110" in low:
+        return "timeout"
+    if (
+        "name or service not known" in low
+        or "temporary failure in name resolution" in low
+        or "no address associated with hostname" in low
+        or "nodename nor servname" in low
+    ):
+        return "dns-resolution"
+    if (
+        "connection refused" in low
+        or "connect:errno=111" in low
+        or "network is unreachable" in low
+        or "no route to host" in low
+    ):
+        return "tcp-connect"
+    if "peer did not return a certificate" in low:
+        return "certificate-unavailable"
+    if "no such file or directory" in err_low or "permission denied" in err_low:
+        return "scanner-error"
+    if handshake_failed:
+        return "handshake-rejected"
+    return "inconclusive"
 
 
 def _parse_brief(out: str, err: str) -> ProbeResult:
@@ -148,16 +220,18 @@ def _parse_brief(out: str, err: str) -> ProbeResult:
         res.ok = True
     else:
         res.error = (err.strip().splitlines() or ["unknown"])[-1][:160]
+    if not res.ok:
+        res.error_class = _classify_failure(text, err, failed)
     return res
 
 
-def fetch_cert(host: str, port: int) -> tuple[str, str]:
-    """Return (pem_chain, error)."""
+def fetch_cert_details(host: str, port: int) -> CertFetchResult:
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    connected = ""
     try:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
         # Same rule as _s_client: SNI carries a DNS hostname, never an
         # IP literal. Some servers reject an IP in server_name.
         try:
@@ -166,25 +240,46 @@ def fetch_cert(host: str, port: int) -> tuple[str, str]:
         except ValueError:
             sni = bare
         with socket.create_connection((bare, port), timeout=PROBE_TIMEOUT) as sock:
+            getpeername = getattr(sock, "getpeername", None)
+            if callable(getpeername):
+                try:
+                    peer = getpeername()
+                    if peer:
+                        connected = str(peer[0])
+                except OSError:
+                    pass
             with ctx.wrap_socket(sock, server_hostname=sni) as ss:
                 der = ss.getpeercert(binary_form=True)
         if not der:
-            return "", "no peer cert"
+            return CertFetchResult(
+                error="no peer cert", connected_address=connected
+            )
         from cryptography import x509
         from cryptography.hazmat.primitives import serialization
 
         cert = x509.load_der_x509_certificate(der)
-        return (
-            cert.public_bytes(serialization.Encoding.PEM).decode(),
-            "",
+        return CertFetchResult(
+            pem=cert.public_bytes(serialization.Encoding.PEM).decode(),
+            connected_address=connected,
         )
     except Exception as exc:  # noqa: BLE001 - report any TLS failure
-        return "", str(exc)[:200]
+        return CertFetchResult(
+            error=str(exc)[:200], connected_address=connected
+        )
+
+
+def fetch_cert(host: str, port: int) -> tuple[str, str]:
+    """Return (pem_chain, error)."""
+    result = fetch_cert_details(host, port)
+    return result.pem, result.error
 
 
 def probe(host: str, port: int = 443) -> TlsReport:
     report = TlsReport(host=host, port=port)
-    report.cert_pem, report.cert_error = fetch_cert(host, port)
+    fetched = fetch_cert_details(host, port)
+    report.cert_pem = fetched.pem
+    report.cert_error = fetched.error
+    report.connected_address = fetched.connected_address
 
     for label, flag in PROTOCOLS:
         out, err, _rc = _s_client(host, port, [flag] if flag else [])

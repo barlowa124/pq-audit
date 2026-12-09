@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 
@@ -100,6 +101,7 @@ class TestInventory:
         assert cert.properties["key-size"] == "2048"
         assert cert.properties["pq-status"] == "classical (HNDL-exposed)"
         assert cert.properties["fingerprint-sha256"]
+        assert cert.properties["public-key-fingerprint-sha256"]
 
     def test_config_findings(self, fixture_dir):
         rep = cbom.inventory(fixture_dir)
