@@ -234,6 +234,11 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
             info.pqc_signature = name
 
     pub = cert.public_key()
+    key_oid = str(getattr(cert, "public_key_algorithm_oid", ""))
+    if key_oid in _PQC_KEY_OIDS:
+        info.pqc_key = _PQC_KEY_OIDS[key_oid]
+    elif key_oid in _PQC_SIG_OIDS:
+        info.pqc_key = _PQC_SIG_OIDS[key_oid]
     pub_type = type(pub).__name__
     if isinstance(pub, rsa.RSAPublicKey):
         info.key_algorithm = "RSA"
@@ -286,6 +291,8 @@ def _run_checks(cert, info: CertInfo, now) -> None:
         f(Finding("CERT-SELF-SIGNED", "medium", "self-signed leaf cert"))
     if info.sig_algorithm and "sha1" in info.sig_algorithm.lower():
         f(Finding("CERT-SHA1", "high", "SHA-1 signature algorithm"))
+    if info.sig_algorithm and "md5" in info.sig_algorithm.lower():
+        f(Finding("CERT-MD5", "high", "MD5 signature algorithm"))
     if info.key_algorithm == "RSA" and info.key_size < MIN_RSA_BITS:
         f(
             Finding(

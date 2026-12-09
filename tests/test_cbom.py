@@ -453,3 +453,47 @@ class TestCLIInventory:
         doc = json.loads(out.read_text())
         assert doc["bomFormat"] == "CycloneDX"
         assert capsys.readouterr().out == ""
+
+
+class TestFourthPassRegressions:
+    def test_encrypted_key_cbom_serializes(self, tmp_path):
+        key, _cert = _make_cert()
+        _write_key(tmp_path / "enc.key", key, password=b"hunter2")
+        rep = cbom.inventory(tmp_path)
+        doc = rep.to_dict()
+        items = rep.compliance_items
+        assert items and items[0]["cnsa_status"] == "unknown"
+        assert items[0]["key_size"] == 0
+        assert doc["components"]
+
+    def test_rsa_sizes_get_distinct_components(self, tmp_path):
+        for size in (2048, 3072):
+            _write_cert(tmp_path / f"r{size}.pem", _make_cert(key_size=size)[1])
+        rep = cbom.inventory(tmp_path)
+        doc = rep.to_dict()
+        comps = [
+            c for c in doc["components"]
+            if c.get("name") == "RSA"
+            and c["cryptoProperties"]["assetType"] == "algorithm"
+        ]
+        assert len(comps) == 2
+        assert len({c["bom-ref"] for c in comps}) == 2
+        cats = {
+            next(p["value"] for p in c["properties"]
+                 if p["name"] == "pqaudit:advisory-category")
+            for c in comps
+        }
+        assert cats == {"flagged", "acceptable"}
+
+    def test_read_str_rejects_truncation(self):
+        with pytest.raises(ValueError):
+            cbom._read_str(b"\x00\x00\x00\x05ab", 0)
+
+    def test_inventory_missing_dir_exit2(self, tmp_path):
+        assert main(["inventory", str(tmp_path / "nope")]) == 2
+
+    def test_inventory_json_unwritable_exit2(self, tmp_path):
+        assert main([
+            "inventory", str(tmp_path),
+            "--json", str(tmp_path / "nope" / "out.json"),
+        ]) == 2

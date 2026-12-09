@@ -355,3 +355,49 @@ class TestChainCLI:
         )
         # no trust anchors at all -> exit 2
         assert rc == 2
+
+
+class TestFourthPassRegressions:
+    def test_truncated_pem_block_raises(self):
+        _, root, _, _, leaf = TestChainVerify()._fixture()
+        data = _pem(leaf) + b"-----BEGIN CERTIFICATE-----\ntruncated\n"
+        with pytest.raises(pki.ChainError):
+            pki.load_pem_certs(data)
+
+    def test_ip_san_chain_by_explicit_ip_and_fallback(self):
+        import ipaddress
+
+        rk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        lk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        now = dt.datetime.now(dt.timezone.utc)
+        root = _make_ca("root", rk, _name("root"), rk)
+        b = (
+            x509.CertificateBuilder()
+            .subject_name(_name("leaf"))
+            .issuer_name(root.subject)
+            .public_key(lk.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=365))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(_key_usage(False), critical=True)
+            .add_extension(
+                x509.SubjectAlternativeName(
+                    [x509.IPAddress(ipaddress.ip_address("10.0.0.5"))]
+                ),
+                critical=False,
+            )
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(rk.public_key()),
+                critical=False,
+            )
+        )
+        leaf_ip = b.sign(rk, hashes.SHA256())
+        res = pki.verify_chain(leaf_ip, [], [root], name="10.0.0.5")
+        assert res.ok, res.error
+        res2 = pki.verify_chain(leaf_ip, [], [root])
+        assert res2.ok, res2.error

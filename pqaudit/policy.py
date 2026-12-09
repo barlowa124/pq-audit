@@ -38,10 +38,14 @@ class Verdict:
 # pre-standard PQC material. Checked first: hybrid groups such as
 # X25519MLKEM768 must resolve to pqc, not flagged.
 _PQ_SUBSTRINGS = (
-    "mlkem", "mldsa", "slhdsa", "hashmldsa", "xmss", "lms",
-    "kyber", "dilithium", "sphincs", "falcon", "bike", "hqc",
-    "mayo", "snova", "classicmceliece", "sntrup", "ntru",
+    "mlkem", "mldsa", "slhdsa", "hashmldsa",
+    "kyber", "dilithium", "sphincs", "falcon",
+    "classicmceliece", "sntrup",
 )
+# Short scheme names matched at token starts, not as substrings:
+# "lms" inside FILMS or helmstream must not read as post-quantum,
+# and "sm4" inside wasm2 must not read as a GOST/SM algorithm.
+_PQ_TOKEN_PREFIXES = ("lms", "xmss", "bike", "hqc", "mayo", "snova", "ntru")
 
 # Deprecated primitives: substring checks on the normalized name.
 _DEPRECATED_SUBSTRINGS = (
@@ -79,7 +83,7 @@ _EC_ACCEPT_TOKENS = {"p384", "p521"}
 _EC_INDICATORS = (
     "secp", "prime256", "prime239", "nistp", "sect", "c2pnb",
     "c2tnb", "brainpool", "curve25519", "curve448", "x25519",
-    "x448", "ed25519", "ed448", "ecdh", "ecdsa", "sm2", "gost",
+    "x448", "ed25519", "ed448", "ecdh", "ecdsa", "gost",
     "p256", "p384", "p521", "p224", "p192",
 )
 
@@ -97,7 +101,16 @@ _PAIRING_SUBSTRINGS = (
     "bn254", "bn256", "bn512", "bn128", "bls12", "bls13",
     "bls24", "bls48", "ipm", "atepairing",
 )
-_GOST_SM_SUBSTRINGS = ("gost", "sm2", "sm3", "sm4", "sm9")
+_GOST_SUBSTRING = "gost"
+_SM_TOKEN_PREFIXES = ("sm2", "sm3", "sm4", "sm9")
+
+
+def _has_pq_material(n: str, toks: set[str]) -> bool:
+    if any(p in n for p in _PQ_SUBSTRINGS):
+        return True
+    return any(
+        t.startswith(_PQ_TOKEN_PREFIXES) for t in toks
+    )
 
 # Cipher-suite tokens that route a name to the symmetric/hash path.
 _CIPHER_NAME_PREFIXES = (
@@ -216,12 +229,14 @@ def _classify(name: str, key_size: int = 0) -> Verdict:
     n = _norm(raw)
     toks = _tokens(raw)
 
-    if any(p in n for p in _PQ_SUBSTRINGS):
+    if _has_pq_material(n, toks):
         return Verdict(
             "pqc",
             "CNSA 2.0 or pre-standard post-quantum algorithm",
         )
-    if any(s in n for s in _GOST_SM_SUBSTRINGS):
+    if _GOST_SUBSTRING in n or any(
+        t.startswith(_SM_TOKEN_PREFIXES) for t in toks
+    ):
         return Verdict("flagged", "non-CNSA national algorithm suite")
 
     cv = _cipher_verdict(toks)
@@ -313,7 +328,11 @@ def _cnsa_status(name: str, key_size: int, verdict: Verdict) -> str:
             return "cnsa2-approved"
         if n == "mldsa87":
             return "cnsa2-approved"
-        if "xmss" in n or re.search(r"(?:^|[^a-z])lms", name.lower()):
+        if (
+            "xmss" in n
+            or re.search(r"(?:^|[^a-z])lms", name.lower())
+            or any(t.startswith("lms") for t in toks)
+        ):
             return "cnsa2-restricted"
         return "not-cnsa-listed"
 

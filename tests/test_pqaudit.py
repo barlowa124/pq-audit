@@ -440,3 +440,47 @@ class TestCLI:
         cp = tmp_path / "ok.pem"
         cp.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
         assert main(["cert", str(cp)]) == 0
+
+
+class TestFourthPassRegressions:
+    def test_md5_sig_flagged(self):
+        import datetime as _dt
+
+        info = certmod.CertInfo(
+            subject="s", issuer="i",
+            sig_algorithm="md5WithRSAEncryption",
+            key_algorithm="RSA", key_size=3072, san_dns=["x.example"],
+        )
+        certmod._run_checks(None, info, _dt.datetime.now(_dt.timezone.utc))
+        assert any(f.rule == "CERT-MD5" and f.severity == "high"
+                   for f in info.findings)
+
+    def test_brief_handshake_failure_not_ok(self):
+        out = (
+            "Protocol version: TLSv1.3\n"
+            "Ciphersuite: TLS_AES_256_GCM_SHA384\n"
+            "handshake failure\n"
+        )
+        res = tlsmod._parse_brief(out, "")
+        assert not res.ok
+
+    def test_ipv6_connect_arg_bracketed(self):
+        assert tlsmod._connect_arg("::1", 8443) == "[::1]:8443"
+        assert tlsmod._connect_arg("example.com", 443) == "example.com:443"
+        assert scanmod.format_target("::1", 443) == "[::1]:443"
+
+    def test_leading_dash_host_rejected(self, capsys):
+        assert main(["scan", "--no-probe", "--", "-evil.example"]) == 2
+
+    def test_scan_json_unwritable_exit2(self, tmp_path):
+        out = tmp_path / "nope" / "out.json"
+        assert main([
+            "scan", "example.com", "--no-probe", "--json", str(out),
+        ]) == 2
+
+    def test_cert_json_unwritable_exit2(self, tmp_path):
+        key, cert = _make_cert(ca=True)
+        cp = tmp_path / "c.pem"
+        cp.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        out = tmp_path / "nope" / "out.json"
+        assert main(["cert", str(cp), "--json", str(out)]) == 2

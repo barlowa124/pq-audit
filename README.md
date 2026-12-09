@@ -33,7 +33,7 @@ Watchlist files contain one target per line. Blank lines and lines starting with
 
 `cert` reports key usage and extended key usage. Name constraints are included. Signature and public-key algorithms are shown. Validity state is checked. Policy category and CNSA alignment are included.
 
-`chain` validates a PEM bundle against trust anchors. The first certificate is the leaf. Later certificates are presented intermediates. Anchors can come from a `--root` file. A `--ca-dir` directory is also accepted. Certifi is used when no anchor is supplied. Validation covers signatures and validity time. Name constraints and hostname matching are checked. Extended key usage is checked for the selected server or client role.
+`chain` validates a PEM bundle against trust anchors. The first certificate is the leaf. Later certificates are presented intermediates. Anchors can come from a `--root` file. A `--ca-dir` directory is also accepted. Certifi is used when no anchor is supplied. Validation covers signatures and validity time. Name constraints and hostname matching are checked. Extended key usage is checked for the selected server or client role. An IP SAN leaf validates against an IP literal name. The same applies when no name is supplied and the leaf has an IP SAN but no DNS SAN.
 
 `inventory` walks a directory and writes a CycloneDX 1.6 CBOM. Certificates and private keys become cryptographic assets. Configuration-derived algorithm names become algorithm or protocol components. CycloneDX-valid output uses namespaced properties for pqaudit-specific findings and compliance details.
 
@@ -72,7 +72,7 @@ Reports can contain internal hostnames. File paths may appear in inventory outpu
 - A completed group probe proves capability for that probe. Deployment share requires separate measurement.
 - Certificate signature readiness and key-exchange readiness are separate migration problems.
 - openssl probing depends on the local OpenSSL version and build options.
-- Filesystem inventory is static evidence. It does not prove which algorithms a running service negotiates.
+- Filesystem inventory is static evidence. It does not prove which algorithms a running service negotiates. Certificate compliance in inventory reflects the subject public key. The signature algorithm is recorded separately. Weak signature hashes surface as certificate findings.
 - The CBOM is evidence for migration planning. It is not a compliance certification.
 
 ## Development
