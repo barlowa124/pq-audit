@@ -195,3 +195,56 @@ class TestFifthPassRegressions:
         v = policy.classify("P256MLKEM768")
         assert v.category == "pqc"
         assert v.cnsa_status == "rfc10024-hybrid"
+
+
+class TestSeventhPassRegressions:
+    def test_cnsa_aligned_rfc10024_hybrid_status(self):
+        v = policy.classify("SecP384r1MLKEM1024")
+        assert v.category == "pqc"
+        assert v.cnsa_status == "rfc10024-hybrid"
+
+    @pytest.mark.parametrize("name", [
+        "umac-64@openssh.com", "umac-128@openssh.com",
+        "umac-64-etm@openssh.com", "umac-128-etm@openssh.com",
+    ])
+    def test_openssh_umac_is_a_recognized_mac(self, name):
+        # UMAC is a current MAC construction, not an unrecognized
+        # algorithm family. It remains outside CNSA approval.
+        v = policy.classify(name)
+        assert v.category == "acceptable"
+        assert v.cnsa_status == "not-cnsa-listed"
+
+    @pytest.mark.parametrize("name", [
+        "SHA-224", "SHA2-224",
+    ])
+    def test_sha224_is_acceptable(self, name):
+        v = policy.classify(name)
+        assert v.category == "acceptable"
+        assert v.cnsa_status == "not-cnsa-listed"
+
+    @pytest.mark.parametrize("name", [
+        "BLAKE2b-512", "BLAKE2s-256", "BLAKE3",
+    ])
+    def test_blake_hashes_are_acceptable(self, name):
+        v = policy.classify(name)
+        assert v.category == "acceptable"
+        assert v.cnsa_status == "not-cnsa-listed"
+
+    @pytest.mark.parametrize("name", [
+        "Twofish", "Serpent", "SEED", "CAST6",
+    ])
+    def test_legacy_modern_block_ciphers_are_acceptable(self, name):
+        # Quantum-adequate symmetric primitives outside CNSA: the
+        # acceptable/not-cnsa-listed bucket, not unrecognized.
+        v = policy.classify(name)
+        assert v.category == "acceptable"
+        assert v.cnsa_status == "not-cnsa-listed"
+
+    def test_aes256_ecb_is_not_cnsa2_approved(self):
+        # ECB is not a CNSA 2.0 mode; a name merely containing
+        # "aes256" must not earn exact-approval by substring.
+        v = policy.classify("AES-256-ECB")
+        assert v.category == "acceptable"
+        assert v.cnsa_status == "not-cnsa-listed"
+        assert policy.classify("aes256-gcm").cnsa_status == (
+            "cnsa2-approved")

@@ -409,3 +409,60 @@ class TestFourthPassRegressions:
         _, _, _, _, leaf = TestChainVerify()._fixture()
         subj = pki._subject_for(leaf, "[2001:db8::1]")
         assert isinstance(subj, verification.IPAddress)
+
+
+class TestSeventhPassRegressions:
+    def test_salvage_loads_valid_blocks_around_corrupt_one(self, tmp_path):
+        # A root file with one corrupt PEM block must keep its valid
+        # certificates in salvage mode (used for trust directories),
+        # while the default strict load still rejects the bundle.
+        rk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        root = _make_ca("root", rk, _name("root"), rk)
+        data = (
+            _pem(root)
+            + b"-----BEGIN CERTIFICATE-----\nAAAA\n"
+              b"-----END CERTIFICATE-----\n"
+            + _pem(root)
+        )
+        with pytest.raises(ValueError):
+            pki.load_pem_certs(data)
+        certs = pki.load_pem_certs(data, salvage=True)
+        assert [c.subject for c in certs] == [root.subject, root.subject]
+        (tmp_path / "roots.pem").write_bytes(data)
+        assert len(pki.load_root_dir(tmp_path)) == 2
+
+    def test_malformed_san_falls_back_to_cn(self):
+        # A SAN extension with invalid DER must not leak a raw
+        # ValueError out of subject derivation; the CN is the fallback.
+        rk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subj = _name("cn.example")
+        leaf = (
+            x509.CertificateBuilder()
+            .subject_name(subj).issuer_name(subj)
+            .public_key(rk.public_key()).serial_number(9)
+            .not_valid_before(dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc))
+            .not_valid_after(dt.datetime(2030, 1, 1, tzinfo=dt.timezone.utc))
+            .add_extension(
+                x509.UnrecognizedExtension(
+                    x509.OID_SUBJECT_ALTERNATIVE_NAME, b"\x30\x03\x02\x01\xff"),
+                critical=False,
+            )
+            .sign(rk, hashes.SHA256())
+        )
+        subject = pki._subject_for(leaf, None)
+        from cryptography.x509 import verification
+        assert isinstance(subject, verification.DNSName)
+
+    def test_unreadable_ca_file_is_skipped(self, tmp_path):
+        rk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        root = _make_ca("root", rk, _name("root"), rk)
+        (tmp_path / "root.pem").write_bytes(_pem(root))
+        unreadable = tmp_path / "unreadable.pem"
+        unreadable.write_text("not a cert")
+        unreadable.chmod(0)
+        try:
+            roots = pki.load_root_dir(tmp_path)
+        finally:
+            unreadable.chmod(0o600)
+        assert len(roots) == 1
+        assert roots[0].subject == root.subject

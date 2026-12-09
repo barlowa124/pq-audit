@@ -115,7 +115,7 @@ def _has_pq_material(n: str, toks: set[str]) -> bool:
 # Cipher-suite tokens that route a name to the symmetric/hash path.
 _CIPHER_NAME_PREFIXES = (
     "aes", "aria", "camellia", "seed", "idea", "blowfish",
-    "cast5", "twofish", "serpent", "sm4", "chacha",
+    "cast5", "cast6", "twofish", "serpent", "sm4", "chacha",
     "rc2", "rc4", "rc5", "des", "3des", "threedes", "salsa",
 )
 _CIPHER_DEPRECATED_TOKENS = _DEPRECATED_TOKENS | {
@@ -126,7 +126,8 @@ _MODERN_PRIMITIVE_PREFIXES = (
     "aes", "aria", "camellia", "chacha", "salsa", "poly1305", "gcm",
     "ccm", "cbc", "ctr", "cfb", "ofb", "hmac", "sha2",
     "sha3", "shake", "cshake", "kmac", "turboshake",
-    "hkdf", "argon2", "scrypt", "pbkdf2", "bcrypt",
+    "hkdf", "argon2", "scrypt", "pbkdf2", "bcrypt", "umac",
+    "blake", "twofish", "serpent", "seed", "cast6",
 )
 _MODERN_PRIMITIVE_TOKENS = {
     "sha256", "sha384", "sha512", "sha2", "sha3", "hmac",
@@ -300,8 +301,8 @@ def _classify(name: str, key_size: int = 0) -> Verdict:
         or t in _MODERN_PRIMITIVE_TOKENS
         for t in toks
     ) or any(s in n for s in (
-        "sha256", "sha384", "sha512", "sha3", "hkdf", "argon2",
-        "scrypt", "pbkdf2",
+        "sha224", "sha2224", "sha256", "sha384", "sha512", "sha3",
+        "hkdf", "argon2", "scrypt", "pbkdf2",
     )):
         return Verdict(
             "acceptable",
@@ -409,9 +410,10 @@ def _cnsa_status(name: str, key_size: int, verdict: Verdict) -> str:
         for s in ("ecdhe", "dhe", "rsa", "sha256", "aes128", "aes192")
     ):
         return "not-cnsa-listed"
-    if "aes256" in n and not any(
-        s in n for s in ("sha256", "camellia", "aria", "chacha")
-    ):
+    # Only an explicit AES-256-GCM/CCM mode is an exact CNSA 2.0 match.
+    # Other modes (ECB, CBC, CTR) and unrelated names merely containing
+    # "aes256" stay unlisted rather than approved.
+    if "aes256gcm" in n or "aes256ccm" in n:
         return "cnsa2-approved"
     return "not-cnsa-listed"
 

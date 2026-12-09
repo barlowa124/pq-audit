@@ -61,6 +61,8 @@ def _validate_host_port(host: str, port: int | None, target: str) -> None:
         raise ValueError(f"empty host in {target!r}")
     if host.startswith("-"):
         raise ValueError(f"host must not start with '-' in {target!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        raise ValueError(f"control character in host in {target!r}")
     if any(ch.isspace() for ch in host):
         raise ValueError(f"whitespace in host in {target!r}")
     if port is not None and not 1 <= port <= 65535:

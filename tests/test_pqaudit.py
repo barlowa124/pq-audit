@@ -604,3 +604,123 @@ class TestSixthPassRegressions:
             f.rule == "CERT-SHA1" and f.severity == "high"
             for f in info.findings
         )
+
+
+class TestSeventhPassRegressions:
+    @staticmethod
+    def _cert_with_replaced_oid(cert, old_hex, new_hex):
+        der = cert.public_bytes(serialization.Encoding.DER)
+        old = bytes.fromhex(old_hex)
+        new = bytes.fromhex(new_hex)
+        assert old in der
+        return x509.load_der_x509_certificate(der.replace(old, new))
+
+    def test_cnsa_aligned_hybrid_group_is_probed_and_ready(self):
+        class R:
+            def __init__(self, ok):
+                self.ok = ok
+                self.protocol = "TLSv1.3" if ok else ""
+                self.cipher = "TLS_AES_256_GCM_SHA384" if ok else ""
+                self.group = ""
+                self.verify = ""
+                self.error = ""
+
+        assert tlsmod.GROUPS[0] == "SecP384r1MLKEM1024"
+        protocols = {
+            "TLS1.3": R(True), "TLS1.2": R(False),
+            "TLS1.1": R(False), "TLS1.0": R(False),
+        }
+        findings = scanmod.analyze_protocols(
+            protocols, {"SecP384r1MLKEM1024": True}
+        )
+        assert any(f["rule"] == "TLS-PQC-READY" for f in findings)
+
+    @pytest.mark.parametrize("ch", ["\x00", "\x07", "\x1f", "\x7f"])
+    def test_control_characters_in_host_rejected(self, ch):
+        from pqaudit.cli import _split_hostport
+
+        with pytest.raises(ValueError):
+            _split_hostport("ex" + ch + "ample.com")
+
+    def test_unknown_signature_oid_does_not_crash_inspection(self):
+        _key, cert = _make_cert(ca=True)
+        # Replace sha256WithRSAEncryption with a same-length unknown OID
+        # in both the TBS and outer signatureAlgorithm fields. The bit
+        # string no longer carries a meaningful signature, which is fine
+        # for an inspection robustness test.
+        mutated = self._cert_with_replaced_oid(
+            cert,
+            "06092a864886f70d01010b",
+            "06092a864886f70d010163",
+        )
+        info = certmod.inspect_cert(mutated)
+        assert info.sig_algorithm == "1.2.840.113549.1.1.99"
+        assert any(
+            f.rule == "CERT-UNKNOWN-SIG" for f in info.findings
+        )
+
+    def test_unknown_public_key_oid_is_rendered_as_dotted_decimal(self):
+        _key, cert = _make_cert(ca=True)
+        mutated = self._cert_with_replaced_oid(
+            cert,
+            "06092a864886f70d010101",
+            "06092a864886f70d010163",
+        )
+        info = certmod.inspect_cert(mutated)
+        assert info.key_algorithm == "1.2.840.113549.1.1.99"
+
+    def test_malformed_san_extension_does_not_crash_inspection(self):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "x")])
+        now = dt.datetime.now(dt.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=30))
+            .add_extension(
+                x509.SubjectAlternativeName([x509.DNSName("a.example")]),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
+        der = cert.public_bytes(serialization.Encoding.DER)
+        valid_san = bytes.fromhex("040d300b8209612e6578616d706c65")
+        invalid_san = bytes.fromhex("040dff0b8209612e6578616d706c65")
+        assert valid_san in der
+        mutated = x509.load_der_x509_certificate(
+            der.replace(valid_san, invalid_san)
+        )
+        info = certmod.inspect_cert(mutated)
+        assert info.san_dns == []
+        assert any(
+            f.rule == "CERT-EXTENSION-PARSE" for f in info.findings
+        )
+
+    def test_dh_temp_key_has_no_named_group(self):
+        # "Server Temp Key: DH, 2048 bits" must not report the bit
+        # count as a negotiated group name.
+        out = (
+            "Protocol : TLSv1.2\n"
+            "Cipher : ECDHE-RSA-AES256-GCM-SHA384\n"
+            "Server Temp Key: DH, 2048 bits\n"
+            "CONNECTION ESTABLISHED\n"
+        )
+        res = tlsmod._parse_brief(out, "")
+        assert res.ok
+        assert res.group == ""
+        assert tlsmod._normalize_group_value("ECDH, prime256v1, 256 bits") == (
+            "prime256v1")
+
+    @pytest.mark.parametrize("san_ips,host", [
+        (["1.2.3.4"], "::ffff:1.2.3.4"),
+        (["::ffff:1.2.3.4"], "1.2.3.4"),
+        (["::ffff:1.2.3.4"], "[::ffff:1.2.3.4]"),
+    ])
+    def test_ipv4_mapped_ipv6_san_matches_ipv4(self, san_ips, host):
+        info = certmod.CertInfo(
+            subject="x", issuer="y", san_ips=san_ips)
+        assert scanmod.hostname_matches(info, host)

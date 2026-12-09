@@ -19,7 +19,7 @@ from pathlib import Path
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.serialization import Encoding
+from cryptography.hazmat.primitives.serialization import Encoding, pkcs12
 
 from . import cert as certmod
 from . import policy
@@ -73,11 +73,10 @@ _SSH_FILE_KEYS = {"identityfile", "certificatefile"}
 _SSH_KEYWORD_RE = re.compile(
     r"(?im)^\s*(KexAlgorithms|HostKeyAlgorithms|"
     r"PubkeyAcceptedAlgorithms|CASignatureAlgorithms|Ciphers|MACs|"
-    r"IdentityFile|CertificateFile)\s+(.+?)\s*$"
+    r"IdentityFile|CertificateFile)\s*(?:=|\s+)\s*(.+?)\s*$"
 )
 _SSH_KEYTYPE_RE = re.compile(
-    r"\b(ssh-[a-z0-9-]+|ecdsa-sha2-[a-z0-9-]+|"
-    r"sk-[a-z0-9-]+@openssh\.com|rsa-sha2-[0-9]+|"
+    r"\b((?:ssh|ecdsa|sk|rsa)-[a-z0-9-]+(?:@openssh\.com)?|"
     r"mlkem[0-9]+x[0-9]+-sha256)\b"
 )
 
@@ -134,29 +133,39 @@ _DEPRECATED_PROTO_RE = re.compile(
     r"TLS1[._]0|TLS1[._]1|DTLSv?1\.0)\b",
     re.IGNORECASE,
 )
+_DIRECTIVE_VALUE_RE = (
+    r"[\"']?\s*(?:=|:|\s+)\s*"
+    r"(?:[\"']([^\"'\n]+)[\"']|([^;\n]+))"
+)
 _PROTOCOL_DIRECTIVE_RE = re.compile(
-    r"(?:ssl_protocols|ssl_min_protocol|ssl_max_protocol|min_version|"
-    r"max_version|MinProtocol|MaxProtocol)\s*[= ]+\s*([^;\n]+)",
+    r"\b(?:ssl_protocols|sslprotocol|ssl_min_protocol|ssl_max_protocol|"
+    r"ssl-min-proto|ssl-max-proto|min_version|max_version|"
+    r"minprotocol|maxprotocol)\b" + _DIRECTIVE_VALUE_RE,
     re.IGNORECASE,
 )
 _CIPHER_RE = re.compile(
-    r"(?:ssl_ciphers|ciphersuites?|cipher_string|CipherString)"
-    r"\s*[= ]+\s*([^;\n]+)",
+    r"\b(?:sslciphersuite[a-z0-9._-]*|ssl_ciphers|ciphersuites?|"
+    r"cipher_string)\b" + _DIRECTIVE_VALUE_RE,
     re.IGNORECASE,
 )
 _GROUP_RE = re.compile(
-    r"(?:ssl_conf_command[^;\n]*Groups|ssl_ecdh_curve|groups|"
-    r"supported_groups|NamedGroup)\s*[= ]+\s*([^;\n]+)",
+    r"(?:\b(?:ssl_ecdh_curve|supported_groups|groups|namedgroup)\b|"
+    r"(?:ssl_conf_command|sslopensslconfcmd)[^;\n]*\bgroups\b)"
+    + _DIRECTIVE_VALUE_RE,
     re.IGNORECASE,
 )
 _CERTFILE_RE = re.compile(
-    r"(?:ssl_certificate|ssl_certificate_key|certfile|keyfile|"
-    r"certificate|private_key)\s*[= ]+\s*([^;\n]+)",
+    r"\b(?:sslcertificatekeyfile|sslcertificatefile|"
+    r"sslcacertificatefile|ssl_certificate_key|ssl_certificate|"
+    r"certfile|keyfile|certificate|private_key)\b" + _DIRECTIVE_VALUE_RE,
     re.IGNORECASE,
 )
 
 _WEAK_CIPHER_RE = re.compile(
     r"(?i)(NULL|EXPORT|RC4|DES40|MD5|anon\b|eNULL)",
+)
+_PROTO_TOKEN_RE = re.compile(
+    r"[+-]?(?:d?tls|ssl)v?\d+(?:[._]\d+)?", re.IGNORECASE,
 )
 
 # Binary fingerprints: (regex on raw bytes, library name, min version
@@ -471,9 +480,21 @@ def _compliance_props(judged) -> dict:
     }
 
 
-def _iter_files(root: Path):
+def _iter_files(root: Path, errors: list | None = None):
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        kept = []
+        for d in dirnames:
+            if d in SKIP_DIRS:
+                continue
+            # os.walk does not descend into symlinked directories.
+            # Record each one so skipped trees stay visible instead
+            # of silently missing from the inventory.
+            if errors is not None and (Path(dirpath) / d).is_symlink():
+                errors.append(
+                    f"{Path(dirpath) / d}: symlinked directory "
+                    "not followed")
+            kept.append(d)
+        dirnames[:] = kept
         for fn in filenames:
             p = Path(dirpath) / fn
             # Regular files only. A FIFO or device node with a
@@ -669,6 +690,11 @@ def _key_asset(path: Path, data: bytes, items: list) -> Asset | None:
         return Asset(str(path), "private-key", path.name, props, findings)
     except Exception:
         return None
+    return _key_object_asset(path, obj, items)
+
+
+def _key_object_asset(path: Path, obj, items: list,
+                      fmt: str = "") -> Asset:
     name = type(obj).__name__
     if name == "RSAPrivateKey":
         algo = "RSA"
@@ -693,8 +719,51 @@ def _key_asset(path: Path, data: bytes, items: list) -> Asset | None:
         "key-size": str(size), "encrypted": "false",
         "pq-status": _pq_status(algo),
     }
+    if fmt:
+        props["format"] = fmt
     props.update(_compliance_props(judged))
     return Asset(str(path), "private-key", path.name, props, findings)
+
+
+def _pkcs12_unreadable_asset(path: Path, items: list) -> Asset:
+    findings = [
+        _finding(
+            "CBOM-PKCS12-UNREADABLE", "info",
+            "PKCS12 container is encrypted or malformed; "
+            "passwordless parse failed", str(path))
+    ]
+    items.append({
+        "path": str(path), "algorithm": "(pkcs12)",
+        "key_size": 0, "category": "unknown",
+        "reason": "passwordless PKCS12 parse failed",
+        "cnsa_status": "unknown",
+    })
+    props = {
+        "asset_type": "private-key", "encrypted": "unknown",
+        "format": "pkcs12", "pq-status": "unknown",
+        "compliance": "unknown",
+    }
+    return Asset(str(path), "private-key", path.name, props, findings)
+
+
+def _pkcs12_assets(path: Path, data: bytes, items: list) -> list[Asset]:
+    try:
+        key, leaf, cas = pkcs12.load_key_and_certificates(data, None)
+    except Exception:
+        return [_pkcs12_unreadable_asset(path, items)]
+    assets: list[Asset] = []
+    if key is not None:
+        assets.append(_key_object_asset(path, key, items, fmt="pkcs12"))
+    seen: set[bytes] = set()
+    for cert in [leaf, *(cas or [])]:
+        if cert is None:
+            continue
+        der = cert.public_bytes(Encoding.DER)
+        if der in seen:
+            continue
+        seen.add(der)
+        assets.append(_certificate_asset(path, cert, items))
+    return assets
 
 
 def _canon_proto(token: str) -> str:
@@ -717,23 +786,58 @@ def _text(path: Path) -> str | None:
         return None
 
 
+def _directive_value(match) -> str:
+    value = match.group(1) if match.group(1) is not None else match.group(2)
+    return value or ""
+
+
+def _config_tokens(value: str) -> list[str]:
+    """Split a loosely structured config directive into clean tokens."""
+    value = value.split("#", 1)[0].strip().rstrip(",")
+    if value.startswith("["):
+        end = value.find("]")
+        value = value[1:end] if end != -1 else value[1:]
+    tokens = []
+    for part in re.split(r"[\s,]+", value):
+        token = part.strip().strip(";").strip("[]{}").strip("'\"")
+        if token:
+            tokens.append(token)
+    return tokens
+
+
+def _directive_tokens(rx, text: str) -> list[str]:
+    tokens = []
+    for match in rx.finditer(text):
+        tokens.extend(_config_tokens(_directive_value(match)))
+    return tokens
+
+
 def _config_asset(path: Path, items: list,
-                  text: str | None = None) -> Asset:
+                  text: str | None = None) -> Asset | None:
     if text is None:
         text = _text(path) or ""
     props: dict[str, object] = {"asset_type": "config"}
     findings: list[dict] = []
     judged: list[tuple[str, int, policy.Verdict]] = []
 
-    protos = set()
-    for m in _PROTOCOL_DIRECTIVE_RE.finditer(text):
-        protos.update(t.strip() for t in re.split(r"[\s,]+", m.group(1)) if t)
-    for m in re.finditer(r"(?im)^\s*ssl_protocols\s+([^;\n]+)", text):
-        protos.update(t.strip() for t in re.split(r"[\s,]+", m.group(1)) if t)
+    # Protocol directives capture to end-of-line, which on lines with
+    # trailing options (HAProxy bind params) sweeps in unrelated
+    # tokens. Keep only version-shaped tokens and Apache set
+    # selectors ("all"/"none", optionally signed).
+    proto_tokens = _directive_tokens(_PROTOCOL_DIRECTIVE_RE, text)
+    protos = {
+        t for t in proto_tokens
+        if _PROTO_TOKEN_RE.fullmatch(t)
+        or t.lstrip("+-").lower() in {"all", "none"}
+    }
     proto_list = sorted(protos)
     if proto_list:
         props["protocols"] = ",".join(proto_list)
         for p in proto_list:
+            # Apache SSLProtocol modifiers: "all"/"none" (optionally
+            # signed) are set selectors, not protocol versions.
+            if p.lstrip("+-").lower() in {"all", "none"}:
+                continue
             judged.append((p, 0, policy.classify(p)))
     deprecated = sorted(
         {_canon_proto(m.group(1)) for m in _DEPRECATED_PROTO_RE.finditer(text)}
@@ -746,8 +850,9 @@ def _config_asset(path: Path, items: list,
             str(path)))
 
     ciphers = []
-    for m in _CIPHER_RE.finditer(text):
-        ciphers.extend(t.strip() for t in re.split(r"[\s:,+]+", m.group(1)) if t)
+    for token in _directive_tokens(_CIPHER_RE, text):
+        token = re.sub(r"@seclevel=\d+$", "", token, flags=re.IGNORECASE)
+        ciphers.extend(t for t in re.split(r"[:+]+", token) if t)
     ciphers = sorted(set(ciphers))
     if ciphers:
         props["cipher-suites"] = ",".join(ciphers[:64])
@@ -771,8 +876,8 @@ def _config_asset(path: Path, items: list,
             f"config lists weak cipher(s): {', '.join(weak[:8])}", str(path)))
 
     groups = []
-    for m in _GROUP_RE.finditer(text):
-        groups.extend(t.strip() for t in re.split(r"[\s,]+", m.group(1)) if t)
+    for token in _directive_tokens(_GROUP_RE, text):
+        groups.extend(t for t in token.split(":") if t)
     groups = sorted(set(groups))
     if groups:
         props["named-groups"] = ",".join(groups[:32])
@@ -786,16 +891,14 @@ def _config_asset(path: Path, items: list,
                 f"config offers PQ hybrid group(s): {', '.join(pq)}", str(path)))
 
     refs = []
-    for m in _CERTFILE_RE.finditer(text):
-        val = m.group(1).strip().strip("'\"")
-        if (
-            val
-            and not val.startswith(("$", "http"))
-            and not any(ch.isspace() for ch in val)
-        ):
+    for val in _directive_tokens(_CERTFILE_RE, text):
+        if val and not val.startswith(("$", "http")):
             refs.append(val)
     if refs:
         props["crypto-file-refs"] = ",".join(sorted(set(refs))[:16])
+
+    if not (proto_list or deprecated or ciphers or groups or refs):
+        return None
 
     # Deprecated protocols and weak ciphers already have dedicated
     # findings; skip re-reporting those exact strings through policy.
@@ -997,7 +1100,7 @@ def inventory(root: str | Path) -> InventoryReport:
         return rep
     text_kinds = {"config", "maybe-config", "ssh-config",
                   "ssh-keylist", "manifest"}
-    for path in _iter_files(root_path):
+    for path in _iter_files(root_path, rep.errors):
         kind = _classify(path)
         try:
             size = path.stat().st_size
@@ -1038,14 +1141,15 @@ def inventory(root: str | Path) -> InventoryReport:
         assets: list[Asset] = []
         asset = None
         if kind in ("cert-or-key", "key-sniff", "cert-sniff"):
-            assets.extend(_cert_assets(path, data, items, rep.errors))
-            if _looks_like_private_key(data):
-                key_asset = _key_asset(path, data, items)
-                if key_asset is not None:
-                    assets.append(key_asset)
-            if not assets and (
-                _looks_like_pem_cert(data) or _looks_like_private_key(data)
-            ):
+            if path.suffix.lower() in {".p12", ".pfx"}:
+                assets.extend(_pkcs12_assets(path, data, items))
+            else:
+                assets.extend(_cert_assets(path, data, items, rep.errors))
+                if _looks_like_private_key(data):
+                    key_asset = _key_asset(path, data, items)
+                    if key_asset is not None:
+                        assets.append(key_asset)
+            if not assets:
                 rep.errors.append(
                     f"{path}: no parseable certificate or private key "
                     "material")
