@@ -67,6 +67,10 @@ The distinction matters. ML-KEM-768 is post-quantum material, but PP-26-4956 lis
 
 Reports can contain internal hostnames. File paths may appear in inventory output. Certificate subjects may appear in scan output. Key metadata may appear in both outputs. Keep reports inside the trust boundary unless those values are safe to share. The CBOM does not include private key material.
 
+## Measurement model
+
+`MEASUREMENT.md` defines the evidence planes around pq-audit. It separates scanner observations from inferred policy values. Traffic-share measurement belongs to terminator operators. Implementation evaluation belongs to validation programs. Compliance decisions belong to system owners.
+
 ## Limitations
 
 - A completed group probe proves capability for that probe. Deployment share requires separate measurement.
