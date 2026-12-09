@@ -32,8 +32,15 @@ class ChainResult:
     error: str = ""
 
 
-def load_pem_certs(data: bytes) -> list[x509.Certificate]:
-    """Load every certificate in a PEM or single DER blob."""
+def load_pem_certs(data: bytes, salvage: bool = False) -> list[x509.Certificate]:
+    """Load every certificate in a PEM or single DER blob.
+
+    Strict by default: a corrupt block fails the whole load, which
+    matters for chain bundles where a dropped intermediate would
+    silently change validation. With ``salvage``, parseable blocks
+    load and corrupt ones are skipped; trust-store directories use
+    that mode so one bad block cannot discard a file's valid roots.
+    """
     certs: list[x509.Certificate] = []
     if b"-----BEGIN CERTIFICATE-----" in data:
         rest = data
@@ -43,10 +50,16 @@ def load_pem_certs(data: bytes) -> list[x509.Certificate]:
                 break
             end = rest.find(b"-----END CERTIFICATE-----", start)
             if end == -1:
+                if salvage:
+                    break
                 raise ChainError("unterminated PEM certificate block")
             end += len(b"-----END CERTIFICATE-----")
             block = rest[start:end]
-            certs.append(x509.load_pem_x509_certificate(block))
+            try:
+                certs.append(x509.load_pem_x509_certificate(block))
+            except ValueError:
+                if not salvage:
+                    raise
             rest = rest[end:]
     else:
         certs.append(x509.load_der_x509_certificate(data))
@@ -55,11 +68,11 @@ def load_pem_certs(data: bytes) -> list[x509.Certificate]:
     return certs
 
 
-def load_cert_file(path: str | Path) -> list[x509.Certificate]:
+def load_cert_file(path: str | Path, salvage: bool = False) -> list[x509.Certificate]:
     p = Path(path)
     if not p.exists():
         raise ChainError(f"no such file: {path}")
-    return load_pem_certs(p.read_bytes())
+    return load_pem_certs(p.read_bytes(), salvage=salvage)
 
 
 def load_root_dir(path: str | Path) -> list[x509.Certificate]:
@@ -69,8 +82,8 @@ def load_root_dir(path: str | Path) -> list[x509.Certificate]:
         if not p.is_file() or p.suffix.lower() not in CERT_SUFFIXES:
             continue
         try:
-            roots.extend(load_cert_file(p))
-        except (ChainError, ValueError):
+            roots.extend(load_cert_file(p, salvage=True))
+        except (ChainError, ValueError, OSError):
             continue
     if not roots:
         raise ChainError(f"no certificates found under {path}")
@@ -122,7 +135,11 @@ def _subject_for(
         try:
             return verification.IPAddress(ipaddress.ip_address(candidate))
         except ValueError:
+            pass
+        try:
             return verification.DNSName(candidate)
+        except ValueError as exc:
+            raise ChainError(f"invalid expected name {name!r}") from exc
     try:
         san = cert.extensions.get_extension_for_class(
             x509.SubjectAlternativeName
@@ -133,14 +150,20 @@ def _subject_for(
         ips = san.get_values_for_type(x509.IPAddress)
         if ips:
             return verification.IPAddress(ips[0])
-    except (x509.ExtensionNotFound, x509.DuplicateExtension):
+    except (x509.ExtensionNotFound, x509.DuplicateExtension, ValueError):
+        # A malformed SAN must not abort subject derivation; fall
+        # through to the CN instead of leaking a raw parse error.
         pass
     cn = cert.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
     if cn:
         try:
             return verification.IPAddress(ipaddress.ip_address(cn[0].value))
         except ValueError:
+            pass
+        try:
             return verification.DNSName(cn[0].value)
+        except ValueError:
+            pass
     raise ChainError(
         "leaf has no DNS/IP SAN or CN; pass --name to set expected name"
     )

@@ -22,6 +22,7 @@ PROTOCOLS = [
 
 # Groups probed for post-quantum readiness, most preferred first.
 GROUPS = [
+    "SecP384r1MLKEM1024",
     "X25519MLKEM768",
     "SecP256r1MLKEM768",
     "X25519",
@@ -34,6 +35,7 @@ GROUPS = [
 # (P-256 negotiates as prime256v1). Aliases are matched as whole
 # tokens so X25519 does not match X25519MLKEM768.
 _GROUP_ALIASES = {
+    "SecP384r1MLKEM1024": {"secp384r1mlkem1024", "p384mlkem1024"},
     "X25519MLKEM768": {"x25519mlkem768"},
     "SecP256r1MLKEM768": {"secp256r1mlkem768", "p256mlkem768"},
     "X25519": {"x25519"},
@@ -94,8 +96,12 @@ def _s_client(host: str, port: int, extra: list[str]) -> tuple[str, str, int]:
 
 def _normalize_group_value(value: str) -> str:
     parts = [part.strip() for part in value.split(",") if part.strip()]
-    if len(parts) >= 2 and parts[0].upper() in {"ECDH", "DH"}:
+    if len(parts) >= 2 and parts[0].upper() == "ECDH":
         return parts[1]
+    if len(parts) >= 2 and parts[0].upper() == "DH":
+        # "DH, 2048 bits" carries no named group; reporting the bit
+        # count as a group would poison the group-name check.
+        return ""
     return parts[0] if parts else ""
 
 

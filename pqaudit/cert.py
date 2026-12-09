@@ -112,6 +112,42 @@ def inspect_pem(pem: str) -> CertInfo:
     return inspect_cert(x509.load_pem_x509_certificate(pem.encode()))
 
 
+
+def _oid_dotted(oid) -> str:
+    """Return the dotted-decimal form of an OID object."""
+    if oid is None:
+        return ""
+    return getattr(oid, "dotted_string", str(oid))
+
+
+def _oid_display(oid) -> str:
+    """Human-readable OID name, falling back to dotted decimal."""
+    if oid is None:
+        return ""
+    name = getattr(oid, "_name", "")
+    if name and name != "Unknown OID":
+        return name
+    return _oid_dotted(oid)
+
+
+def _extension_value(cert, extclass, info: CertInfo):
+    """Read an extension value without letting malformed DER abort inspection."""
+    try:
+        return cert.extensions.get_extension_for_class(extclass).value
+    except (x509.ExtensionNotFound, x509.DuplicateExtension):
+        # Duplicate extensions occur in malformed real-world certs;
+        # treat the value as unavailable instead of crashing.
+        return None
+    except (ValueError, UnsupportedAlgorithm):
+        info.findings.append(
+            Finding(
+                "CERT-EXTENSION-PARSE",
+                "medium",
+                f"could not parse {extclass.__name__} extension",
+            )
+        )
+        return None
+
 def _self_signature_verifies(cert: x509.Certificate) -> bool:
     """Verify the certificate signature with its own subject public key."""
     try:
@@ -161,41 +197,26 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
     info = CertInfo(
         subject=cert.subject.rfc4514_string(),
         issuer=cert.issuer.rfc4514_string(),
-        sig_algorithm=getattr(
-            cert.signature_algorithm_oid, "_name",
-            str(cert.signature_algorithm_oid),
-        ),
+        sig_algorithm=_oid_display(cert.signature_algorithm_oid),
         self_signed=(
             cert.subject == cert.issuer and _self_signature_verifies(cert)
         ),
     )
 
-    try:
-        san = cert.extensions.get_extension_for_class(
-            x509.SubjectAlternativeName
-        ).value
+    san = _extension_value(cert, x509.SubjectAlternativeName, info)
+    if san is not None:
         info.san_dns = list(san.get_values_for_type(x509.DNSName))
         info.san_ips = [
             str(ip)
             for ip in san.get_values_for_type(x509.IPAddress)
         ]
-    except (x509.ExtensionNotFound, x509.DuplicateExtension):
-        # Duplicate extensions occur in malformed real-world certs;
-        # treat the value as unavailable instead of crashing.
-        pass
 
-    try:
-        bc = cert.extensions.get_extension_for_class(
-            x509.BasicConstraints
-        )
-        info.is_ca = bool(bc.value.ca)
-    except (x509.ExtensionNotFound, x509.DuplicateExtension):
-        # Duplicate extensions occur in malformed real-world certs;
-        # treat the value as unavailable instead of crashing.
-        pass
+    bc = _extension_value(cert, x509.BasicConstraints, info)
+    if bc is not None:
+        info.is_ca = bool(bc.ca)
 
-    try:
-        ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+    ku = _extension_value(cert, x509.KeyUsage, info)
+    if ku is not None:
         info.key_usage = [
             a for a in _KEY_USAGE_ATTRS[:7] if getattr(ku, a, False)
         ]
@@ -204,27 +225,13 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
             for a in _KEY_USAGE_ATTRS[7:]:
                 if getattr(ku, a, False):
                     info.key_usage.append(a)
-    except (x509.ExtensionNotFound, x509.DuplicateExtension):
-        # Duplicate extensions occur in malformed real-world certs;
-        # treat the value as unavailable instead of crashing.
-        pass
 
-    try:
-        eku = cert.extensions.get_extension_for_class(
-            x509.ExtendedKeyUsage
-        ).value
-        info.extended_key_usage = [
-            getattr(o, "_name", str(o)) for o in eku
-        ]
-    except (x509.ExtensionNotFound, x509.DuplicateExtension):
-        # Duplicate extensions occur in malformed real-world certs;
-        # treat the value as unavailable instead of crashing.
-        pass
+    eku = _extension_value(cert, x509.ExtendedKeyUsage, info)
+    if eku is not None:
+        info.extended_key_usage = [_oid_display(o) for o in eku]
 
-    try:
-        nc = cert.extensions.get_extension_for_class(
-            x509.NameConstraints
-        ).value
+    nc = _extension_value(cert, x509.NameConstraints, info)
+    if nc is not None:
         parts = []
         if nc.permitted_subtrees:
             parts.append(
@@ -233,12 +240,8 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
         if nc.excluded_subtrees:
             parts.append(f"excluded={len(nc.excluded_subtrees)}")
         info.name_constraints = ",".join(parts)
-    except (x509.ExtensionNotFound, x509.DuplicateExtension):
-        # Duplicate extensions occur in malformed real-world certs;
-        # treat the value as unavailable instead of crashing.
-        pass
 
-    sig_oid = str(cert.signature_algorithm_oid)
+    sig_oid = _oid_dotted(cert.signature_algorithm_oid)
     info.pqc_signature = _PQC_SIG_OIDS.get(sig_oid, "")
     if not info.pqc_signature:
         name = getattr(cert.signature_algorithm_oid, "_name", "")
@@ -250,7 +253,9 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
         pub = cert.public_key()
     except Exception:  # noqa: BLE001 - unsupported key OID
         pub = None
-    key_oid = str(getattr(cert, "public_key_algorithm_oid", ""))
+    key_oid = _oid_dotted(
+        getattr(cert, "public_key_algorithm_oid", None)
+    )
     if key_oid in _PQC_KEY_OIDS:
         info.pqc_key = _PQC_KEY_OIDS[key_oid]
     elif key_oid in _PQC_SIG_OIDS:
@@ -316,8 +321,20 @@ def _run_checks(cert, info: CertInfo, now) -> None:
         md5_reported = True
     # OID display names hide the hash for parameterized schemes
     # (RSASSA-PSS carries no hash choice in its name). Ask the
-    # cryptography object directly when one is available.
-    hash_alg = getattr(cert, "signature_hash_algorithm", None)
+    # cryptography object directly when one is available. Unknown
+    # signature algorithms must not make inspection fail.
+    hash_alg = None
+    if cert is not None:
+        try:
+            hash_alg = cert.signature_hash_algorithm
+        except (UnsupportedAlgorithm, ValueError):
+            f(
+                Finding(
+                    "CERT-UNKNOWN-SIG",
+                    "medium",
+                    f"unrecognized signature algorithm {info.sig_algorithm}",
+                )
+            )
     if isinstance(hash_alg, hashes.SHA1) and not sha1_reported:
         f(Finding("CERT-SHA1", "high", "SHA-1 signature algorithm"))
     elif isinstance(hash_alg, hashes.MD5) and not md5_reported:

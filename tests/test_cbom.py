@@ -584,3 +584,165 @@ class TestSixthPassRegressions:
         assert any(
             "bundle.pem" in e and "unparseable" in e for e in rep.errors
         )
+
+
+class TestSeventhPassRegressions:
+    def test_corrupt_der_records_parse_error(self, tmp_path):
+        (tmp_path / "bad.der").write_bytes(b"not a certificate")
+        rep = cbom.inventory(tmp_path)
+        assert not rep.assets
+        assert any("bad.der" in e and "no parseable" in e
+                   for e in rep.errors)
+
+    def test_unencrypted_pkcs12_inventories_key_and_certificates(self, tmp_path):
+        from cryptography.hazmat.primitives.serialization import pkcs12
+
+        key, cert = _make_cert()
+        data = pkcs12.serialize_key_and_certificates(
+            b"fixture", key, cert, None, serialization.NoEncryption()
+        )
+        (tmp_path / "bundle.pfx").write_bytes(data)
+        rep = cbom.inventory(tmp_path)
+        kinds = {a.kind for a in rep.assets}
+        assert {"certificate", "private-key"} <= kinds
+        key_asset = next(a for a in rep.assets if a.kind == "private-key")
+        assert key_asset.properties["format"] == "pkcs12"
+        assert key_asset.properties["algorithm"] == "RSA"
+
+    def test_unreadable_pkcs12_is_inventoried_not_dropped(self, tmp_path):
+        from cryptography.hazmat.primitives.serialization import pkcs12
+
+        key, cert = _make_cert()
+        data = pkcs12.serialize_key_and_certificates(
+            b"fixture", key, cert, None,
+            serialization.BestAvailableEncryption(b"pw"),
+        )
+        (tmp_path / "encrypted.p12").write_bytes(data)
+        rep = cbom.inventory(tmp_path)
+        asset = next((a for a in rep.assets if a.path.endswith("encrypted.p12")), None)
+        assert asset is not None
+        assert asset.kind == "private-key"
+        assert asset.properties["format"] == "pkcs12"
+        assert any(f["rule"] == "CBOM-PKCS12-UNREADABLE"
+                   for f in asset.findings)
+
+    def test_ssh_config_equals_separator(self, tmp_path):
+        (tmp_path / "ssh_config").write_text(
+            "Host *\n  KexAlgorithms=curve25519-sha256\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets if a.path.endswith("ssh_config"))
+        assert asset.properties["ssh-kex"] == "curve25519-sha256"
+
+    def test_openssh_certificate_key_type_is_not_truncated(self, tmp_path):
+        (tmp_path / "authorized_keys").write_text(
+            "ssh-ed25519-cert-v01@openssh.com AAAA fake user@host\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets if a.path.endswith("authorized_keys"))
+        assert "ssh-ed25519-cert-v01@openssh.com" in (
+            asset.properties["key-algorithms"]
+        )
+
+    def test_quoted_config_values_are_clean_tokens(self, tmp_path):
+        (tmp_path / "nginx.conf").write_text(
+            'ssl_protocols "TLSv1.2 TLSv1.3";\n'
+            "ssl_ciphers 'ECDHE-RSA-AES256-GCM-SHA384:!aNULL';\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        algos = {i["algorithm"] for i in rep.compliance_items}
+        assert "TLSv1.3" in algos
+        assert "ECDHE-RSA-AES256-GCM-SHA384" in algos
+        assert not any(a.startswith(("'", '"')) for a in algos)
+        assert "!aNULL" not in algos
+
+    @pytest.mark.parametrize("filename,text", [
+        ("x.yaml", "ssl_protocols: TLSv1.0\n"),
+        ("x.json", '{"ssl_protocols": "TLSv1.0"}\n'),
+    ])
+    def test_colon_separated_config_directives(self, tmp_path, filename, text):
+        (tmp_path / filename).write_text(text)
+        rep = cbom.inventory(tmp_path)
+        item = next(
+            (i for i in rep.compliance_items if i["algorithm"] == "TLSv1.0"),
+            None,
+        )
+        assert item is not None
+        assert item["category"] == "deprecated"
+
+    def test_config_without_crypto_directives_is_not_an_asset(self, tmp_path):
+        (tmp_path / "data.json").write_text('{"foo": 1}\n')
+        rep = cbom.inventory(tmp_path)
+        assert not rep.assets
+
+
+def test_colon_separated_named_groups_split(tmp_path):
+    (tmp_path / "nginx.conf").write_text(
+        "ssl_ecdh_curve X25519:P-384;\n"
+    )
+    rep = cbom.inventory(tmp_path)
+    algos = {i["algorithm"] for i in rep.compliance_items}
+    assert "X25519" in algos
+    assert "P-384" in algos
+    assert "X25519:P-384" not in algos
+
+
+def test_seclevel_suffix_is_not_inventoried_as_cipher(tmp_path):
+    (tmp_path / "openssl.cnf").write_text(
+        "CipherString = DEFAULT@SECLEVEL=2\n"
+    )
+    rep = cbom.inventory(tmp_path)
+    algos = {i["algorithm"] for i in rep.compliance_items}
+    assert "DEFAULT@SECLEVEL=2" not in algos
+    assert "@SECLEVEL=2" not in algos
+    assert not any("SECLEVEL" in a for a in algos)
+
+
+def test_apache_directives_are_inventoried(tmp_path):
+    (tmp_path / "site.conf").write_text(
+        "SSLProtocol all -TLSv1.0 -TLSv1.1\n"
+        "SSLCipherSuite HIGH:!aNULL:!MD5\n"
+        "SSLCertificateFile /etc/ssl/certs/site.crt\n"
+        "SSLCertificateKeyFile /etc/ssl/private/site.key\n"
+    )
+    rep = cbom.inventory(tmp_path)
+    assets = [a for a in rep.assets if a.kind == "config"]
+    assert len(assets) == 1
+    props = assets[0].properties
+    assert "all" in props["protocols"]
+    assert "-TLSv1.0" in props["protocols"]
+    assert "HIGH" in props["cipher-suites"]
+    assert "/etc/ssl/certs/site.crt" in props["crypto-file-refs"]
+    algos = {i["algorithm"] for i in rep.compliance_items}
+    # Set selectors are listed but never judged as algorithms.
+    assert "all" not in algos
+    assert "HIGH" not in algos
+
+
+def test_haproxy_bind_options_do_not_pollute_protocols(tmp_path):
+    (tmp_path / "haproxy.cfg").write_text(
+        "bind :443 ssl crt /etc/ssl/haproxy.pem "
+        "ssl-min-proto TLSv1.0 ssl-max-proto TLSv1.3 "
+        "ciphersuites TLS_AES_256_GCM_SHA384\n"
+    )
+    rep = cbom.inventory(tmp_path)
+    assets = [a for a in rep.assets if a.kind == "config"]
+    assert len(assets) == 1
+    protos = assets[0].properties["protocols"].split(",")
+    assert protos == ["TLSv1.0", "TLSv1.3"]
+    algos = {i["algorithm"] for i in rep.compliance_items}
+    assert "ciphersuites" not in algos
+    assert "ssl-max-proto" not in algos
+
+
+def test_symlinked_directory_is_recorded_not_followed(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "nginx.conf").write_text("ssl_protocols TLSv1.2;\n")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "linkdir").symlink_to(real, target_is_directory=True)
+    rep = cbom.inventory(root)
+    assert rep.assets == []
+    assert any(
+        "symlinked directory not followed" in e for e in rep.errors)

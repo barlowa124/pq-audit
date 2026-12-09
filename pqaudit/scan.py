@@ -9,7 +9,11 @@ from . import cert as certmod
 from . import policy
 from . import tls as tlsmod
 
-PQ_GROUPS = ("X25519MLKEM768", "SecP256r1MLKEM768")
+PQ_GROUPS = (
+    "SecP384r1MLKEM1024",
+    "X25519MLKEM768",
+    "SecP256r1MLKEM768",
+)
 DEPRECATED_PROTOCOLS = ("TLS1.0", "TLS1.1")
 
 
@@ -67,19 +71,30 @@ def _dnsname_match(pattern: str, hostname: str) -> bool:
     return pattern == hostname and "*" not in pattern
 
 
+def _norm_ip(value):
+    """Normalize an IP literal for SAN comparison.
+
+    IPv4-mapped IPv6 forms (::ffff:1.2.3.4) compare unequal to the
+    plain IPv4 address in ipaddress, so fold them before comparing.
+    """
+    ip = ipaddress.ip_address(value)
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return mapped if mapped is not None else ip
+
+
 def hostname_matches(info: certmod.CertInfo, hostname: str) -> bool:
     """RFC 6125-style SAN matching for DNS names and IP literals."""
     host = hostname.strip().strip("[]")
     if not host:
         return False
     try:
-        host_ip = ipaddress.ip_address(host)
+        host_ip = _norm_ip(host)
     except ValueError:
         host_ip = None
     if host_ip is not None:
         for value in info.san_ips:
             try:
-                if ipaddress.ip_address(value) == host_ip:
+                if _norm_ip(value) == host_ip:
                     return True
             except ValueError:
                 continue
