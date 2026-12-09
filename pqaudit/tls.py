@@ -81,21 +81,30 @@ def _s_client(host: str, port: int, extra: list[str]) -> tuple[str, str, int]:
         return "", str(exc), -1
 
 
+def _normalize_group_value(value: str) -> str:
+    parts = [part.strip() for part in value.split(",") if part.strip()]
+    if len(parts) >= 2 and parts[0].upper() in {"ECDH", "DH"}:
+        return parts[1]
+    return parts[0] if parts else ""
+
+
 def _parse_brief(out: str, err: str) -> ProbeResult:
     res = ProbeResult(ok=False)
     text = out + "\n" + err
-    m = re.search(r"Protocol\s*:\s*(\S+)", text)
+    m = re.search(r"Protocol(?:\s+version)?\s*:\s*(\S+)", text, re.IGNORECASE)
     if m:
         res.protocol = m.group(1)
-    m = re.search(r"Cipher\s*:\s*(\S+)", text)
+    m = re.search(r"(?:Ciphersuite|Cipher)\s*:\s*(\S+)", text, re.IGNORECASE)
     if m:
         res.cipher = m.group(1)
-    m = re.search(r"(?:Peer|Server) Temp Key:\s*(.+)", text)
+    m = re.search(r"Negotiated\s+TLS1\.3\s+group\s*:\s*([^,\n]+)", text, re.IGNORECASE)
+    if not m:
+        m = re.search(r"(?:Peer|Server) Temp Key\s*:\s*([^\n]+)", text, re.IGNORECASE)
     if m:
-        res.group = m.group(1).strip()
-    m = re.search(r"Verification:\s*(\S+)", text)
+        res.group = _normalize_group_value(m.group(1).strip())
+    m = re.search(r"Verification(?:\s+error)?\s*:\s*([^\n]+)", text, re.IGNORECASE)
     if m:
-        res.verify = m.group(1)
+        res.verify = m.group(1).strip()
     if "CONNECTION ESTABLISHED" in text or "Verification: OK" in text or res.protocol:
         res.ok = True
     elif "handshake failure" in text.lower() or "no protocols available" in text.lower() or "wrong version number" in text.lower():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import socket
 import subprocess
 import time
@@ -61,6 +62,32 @@ def _write_pair(tmp_path, key, cert, prefix="srv"):
     )
     cp.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     return str(kp), str(cp)
+
+
+def _make_san_cert(cn: str, san_dns: list[str]):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=30))
+        .add_extension(
+            x509.BasicConstraints(ca=False, path_length=None), critical=True
+        )
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.DNSName(d) for d in san_dns]
+            ),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    return key, cert
 
 
 class TestCert:
@@ -133,6 +160,85 @@ class TestCert:
         key, cert = _make_cert(not_before_days_ago=-5, ca=True)
         info = certmod.inspect_cert(cert)
         assert any(f.rule == "CERT-NOT-YET-VALID" for f in info.findings)
+
+    def test_self_signed_requires_signature_verification(self):
+        subject_key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        signing_key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "same")])
+        now = dt.datetime.now(dt.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(subject_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=30))
+            .sign(signing_key, hashes.SHA256())
+        )
+        info = certmod.inspect_cert(cert)
+        assert not info.self_signed
+
+    def test_true_self_signed_signature_verifies(self):
+        _key, cert = _make_cert(ca=True)
+        info = certmod.inspect_cert(cert)
+        assert info.self_signed
+
+
+class TestParseBrief:
+    def test_openssl3_tls13_brief_output(self):
+        out = (
+            "CONNECTION ESTABLISHED\n"
+            "Protocol version: TLSv1.3\n"
+            "Ciphersuite: TLS_AES_256_GCM_SHA384\n"
+            "Peer certificate: CN=cloudflare.com\n"
+            "Hash used: SHA256\n"
+            "Signature type: ecdsa_secp256r1_sha256\n"
+            "Verification: OK\n"
+            "Negotiated TLS1.3 group: X25519MLKEM768\n"
+            "DONE\n"
+        )
+        res = tlsmod._parse_brief(out, "")
+        assert res.ok
+        assert res.protocol == "TLSv1.3"
+        assert res.cipher == "TLS_AES_256_GCM_SHA384"
+        assert res.group == "X25519MLKEM768"
+        assert res.verify == "OK"
+
+    def test_openssl3_tls12_brief_output(self):
+        out = (
+            "CONNECTION ESTABLISHED\n"
+            "Protocol version: TLSv1.2\n"
+            "Ciphersuite: ECDHE-RSA-AES256-GCM-SHA384\n"
+            "Peer certificate: CN=localhost\n"
+            "Hash used: SHA256\n"
+            "Signature type: rsa_pss_rsae_sha256\n"
+            "Verification error: self-signed certificate\n"
+            "Peer Temp Key: X25519, 253 bits\n"
+            "DONE\n"
+        )
+        res = tlsmod._parse_brief(out, "")
+        assert res.ok
+        assert res.protocol == "TLSv1.2"
+        assert res.cipher == "ECDHE-RSA-AES256-GCM-SHA384"
+        assert res.group == "X25519"
+        assert res.verify == "self-signed certificate"
+
+    def test_openssl3_ecdh_temp_key_output(self):
+        out = (
+            "CONNECTION ESTABLISHED\n"
+            "Protocol version: TLSv1.3\n"
+            "Ciphersuite: TLS_AES_256_GCM_SHA384\n"
+            "Verification: OK\n"
+            "Peer Temp Key: ECDH, prime256v1, 256 bits\n"
+            "DONE\n"
+        )
+        res = tlsmod._parse_brief(out, "")
+        assert res.group == "prime256v1"
 
 
 @pytest.fixture(scope="module")
@@ -231,7 +337,13 @@ class TestHostPort:
 
         assert _split_hostport(target) == (host, port)
 
-    @pytest.mark.parametrize("target", ["host:abc", "[::1", "[::1]x:1"])
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "host:abc", "[::1", "[::1]x:1", "host:0",
+            "host:-1", "host:65536", ":443", "",
+        ],
+    )
     def test_bad_target(self, target):
         from pqaudit.cli import _split_hostport
 
@@ -241,12 +353,61 @@ class TestHostPort:
     def test_scan_bad_port_exit2(self, capsys):
         assert main(["scan", "host:abc", "--no-probe"]) == 2
 
+    def test_scan_watchlist_jsonl(self, tmp_path):
+        hosts = tmp_path / "hosts.txt"
+        hosts.write_text(
+            "# comment\n"
+            "example.com\n"
+            "\n"
+            "example.org:8443\n"
+        )
+        out = tmp_path / "scan.jsonl"
+        rc = main([
+            "scan", "--watchlist", str(hosts),
+            "--no-probe", "--json", str(out),
+        ])
+        assert rc == 0
+        rows = [json.loads(line) for line in out.read_text().splitlines()]
+        assert [r["target"] for r in rows] == [
+            "example.com:443", "example.org:8443",
+        ]
+
 
 class TestScanPem:
     def test_bad_pem(self):
         cert_dict, findings = scanmod.scan_cert_pem("junk", "t")
         assert cert_dict == {}
         assert findings[0]["rule"] == "CERT-PARSE"
+
+    def test_hostname_mismatch_flagged(self):
+        _key, cert = _make_san_cert(
+            "www.good.example", ["www.good.example"]
+        )
+        pem = cert.public_bytes(serialization.Encoding.PEM).decode()
+        _cert_dict, findings = scanmod.scan_cert_pem(
+            pem, "evil.example:443"
+        )
+        assert any(f["rule"] == "CERT-NAME-MISMATCH" for f in findings)
+
+    def test_hostname_match_not_flagged(self):
+        _key, cert = _make_san_cert(
+            "www.good.example", ["www.good.example"]
+        )
+        pem = cert.public_bytes(serialization.Encoding.PEM).decode()
+        _cert_dict, findings = scanmod.scan_cert_pem(
+            pem, "www.good.example:443"
+        )
+        assert not any(f["rule"] == "CERT-NAME-MISMATCH" for f in findings)
+
+    def test_wildcard_hostname_matches_one_label(self):
+        _key, cert = _make_san_cert(
+            "wildcard.example", ["*.good.example"]
+        )
+        pem = cert.public_bytes(serialization.Encoding.PEM).decode()
+        _cert_dict, findings = scanmod.scan_cert_pem(
+            pem, "www.good.example:443"
+        )
+        assert not any(f["rule"] == "CERT-NAME-MISMATCH" for f in findings)
 
     def test_unreachable(self):
         class R:

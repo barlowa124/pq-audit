@@ -8,10 +8,12 @@ document plus policy findings.
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
 import re
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,6 +22,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import Encoding
 
 from . import cert as certmod
+from . import pki
 from . import policy
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".hg", ".svn"}
@@ -187,6 +190,143 @@ class Asset:
     findings: list[dict] = field(default_factory=list)
 
 
+def _nx_prop(name: str, value: object) -> dict:
+    return {"name": name, "value": str(value)}
+
+
+def _bom_ref(prefix: str, *parts: object) -> str:
+    digest = hashlib.sha256(
+        "\x1f".join(str(p) for p in parts).encode()
+    ).hexdigest()[:24]
+    return f"{prefix}/{digest}"
+
+
+def _asset_properties(asset: Asset) -> list[dict]:
+    props = [
+        _nx_prop("pqaudit:path", asset.path),
+        _nx_prop("pqaudit:asset-kind", asset.kind),
+    ]
+    props.extend(
+        _nx_prop(f"pqaudit:asset:{key}", value)
+        for key, value in sorted(asset.properties.items())
+    )
+    return props
+
+
+def _primitive_for(name: str) -> str:
+    n = re.sub(r"[^a-z0-9]", "", name.lower())
+    if any(s in n for s in ("mlkem", "kyber", "ntru", "sntrup")):
+        return "kem"
+    if any(s in n for s in ("mldsa", "slhdsa", "dilithium", "falcon", "sphincs")):
+        return "signature"
+    if any(s in n for s in ("ed25519", "ed448", "eddsa", "ecdsa", "dsa")):
+        return "signature"
+    if any(s in n for s in ("x25519", "x448", "ecdh", "diffiehellman", "ffdhe")):
+        return "key-agree"
+    if any(s in n for s in ("sha256", "sha384", "sha512", "sha3", "md5", "sha1")):
+        return "hash"
+    if any(s in n for s in ("hkdf", "pbkdf", "argon2", "scrypt", "bcrypt")):
+        return "kdf"
+    if any(s in n for s in ("chacha", "rc4", "rc2")):
+        return "stream-cipher"
+    if any(s in n for s in ("aes", "camellia", "aria", "des", "3des")):
+        return "ae" if "gcm" in n or "ccm" in n else "block-cipher"
+    return ""
+
+
+def _parameter_for(name: str) -> str:
+    low = name.lower()
+    for pattern in (
+        r"ml-?kem-?(512|768|1024)",
+        r"ml-?dsa-?(44|65|87)",
+        r"rsa[^0-9]*(2048|3072|4096|7680|8192)",
+        r"(?:nistp|p-|secp)(224|256|384|521)",
+        r"aes-?(128|192|256)",
+    ):
+        m = re.search(pattern, low)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _is_protocol_name(name: str) -> bool:
+    return bool(re.fullmatch(r"(?:d?tls|ssl)v?\d(?:[._]\d)?", name.lower()))
+
+
+def _algorithm_component(item: dict, source_paths: list[str]) -> dict:
+    name = item["algorithm"]
+    if _is_protocol_name(name):
+        crypto = {
+            "assetType": "protocol",
+            "protocolProperties": {
+                "type": "tls" if "tls" in name.lower() else "other",
+                "version": name,
+            },
+        }
+    else:
+        alg_props = {}
+        primitive = _primitive_for(name)
+        parameter = _parameter_for(name)
+        if primitive:
+            alg_props["primitive"] = primitive
+        if parameter:
+            alg_props["parameterSetIdentifier"] = parameter
+        crypto = {"assetType": "algorithm"}
+        if alg_props:
+            crypto["algorithmProperties"] = alg_props
+    return {
+        "type": "cryptographic-asset",
+        "bom-ref": _bom_ref("crypto/algorithm", name),
+        "name": name,
+        "cryptoProperties": crypto,
+        "properties": [
+            _nx_prop("pqaudit:source-paths", ",".join(source_paths[:16])),
+            _nx_prop("pqaudit:advisory-category", item["category"]),
+            _nx_prop("pqaudit:cnsa-status", item["cnsa_status"]),
+            _nx_prop("pqaudit:classification-reason", item["reason"]),
+        ],
+    }
+
+
+def _file_component(asset: Asset) -> dict:
+    comp = {
+        "type": "file",
+        "bom-ref": _bom_ref("file", asset.path, asset.kind),
+        "name": asset.name,
+        "properties": _asset_properties(asset),
+    }
+    if asset.kind == "certificate":
+        cert_props = {"certificateFormat": "X.509"}
+        mapping = {
+            "subject": "subjectName",
+            "issuer": "issuerName",
+            "not-before": "notValidBefore",
+            "not-after": "notValidAfter",
+        }
+        for source, target in mapping.items():
+            value = asset.properties.get(source)
+            if value:
+                cert_props[target] = value
+        comp["type"] = "cryptographic-asset"
+        comp["cryptoProperties"] = {
+            "assetType": "certificate",
+            "certificateProperties": cert_props,
+        }
+    elif asset.kind == "private-key":
+        key_props = {"type": "private-key"}
+        size = str(asset.properties.get("key-size", ""))
+        if size.isdigit() and int(size):
+            key_props["size"] = int(size)
+        if asset.properties.get("format"):
+            key_props["format"] = asset.properties["format"]
+        comp["type"] = "cryptographic-asset"
+        comp["cryptoProperties"] = {
+            "assetType": "related-crypto-material",
+            "relatedCryptoMaterialProperties": key_props,
+        }
+    return comp
+
+
 @dataclass
 class InventoryReport:
     root: str
@@ -198,32 +338,60 @@ class InventoryReport:
     compliance: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        components = []
-        for a in self.assets:
-            props = [{"name": k, "value": v} for k, v in a.properties.items()]
+        components = [_file_component(a) for a in self.assets]
+        by_algorithm: dict[str, dict] = {}
+        sources: dict[str, list[str]] = {}
+        for item in self.compliance_items:
+            key = item["algorithm"].lower()
+            by_algorithm.setdefault(key, item)
+            sources.setdefault(key, [])
+            if item["path"] not in sources[key]:
+                sources[key].append(item["path"])
+        for key in sorted(by_algorithm):
             components.append(
-                {
-                    "type": "crypto-asset",
-                    "name": a.name,
-                    "bom-ref": a.path,
-                    "crypto_properties": props,
-                }
+                _algorithm_component(by_algorithm[key], sources[key])
             )
+
+        properties = [
+            _nx_prop("pqaudit:source-root", self.root),
+            _nx_prop("pqaudit:files-scanned", self.files_scanned),
+        ]
+        for category, count in sorted(self.compliance.items()):
+            properties.append(
+                _nx_prop(f"pqaudit:compliance:{category}", count)
+            )
+        properties.extend(
+            _nx_prop("pqaudit:compliance-item", json.dumps(item, sort_keys=True))
+            for item in self.compliance_items
+        )
+        properties.extend(
+            _nx_prop(
+                f"pqaudit:finding:{finding['rule']}",
+                json.dumps(finding, sort_keys=True),
+            )
+            for finding in self.findings
+        )
+        properties.extend(
+            _nx_prop("pqaudit:error", error) for error in self.errors
+        )
+        timestamp = dt.datetime.now(dt.timezone.utc).isoformat().replace(
+            "+00:00", "Z"
+        )
         return {
-            "bomFormat": "CBOM",
-            "specVersion": "1.0",
+            "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+            "version": 1,
             "metadata": {
-                "component": {"name": "pqaudit-inventory", "type": "application"},
-                "properties": [
-                    {"name": "source-root", "value": self.root},
-                    {"name": "files-scanned", "value": self.files_scanned},
-                ],
+                "timestamp": timestamp,
+                "component": {
+                    "name": "pqaudit-inventory",
+                    "type": "application",
+                },
             },
             "components": components,
-            "compliance": self.compliance,
-            "compliance-items": self.compliance_items,
-            "findings": self.findings,
-            "errors": self.errors,
+            "properties": properties,
         }
 
 
@@ -251,6 +419,7 @@ def _flush_policy(path, judged, items, findings, skip=frozenset(),
             "algorithm": algo,
             "category": verdict.category,
             "reason": verdict.reason,
+            "cnsa_status": verdict.cnsa_status,
         })
         if (
             verdict.category in _CAT_FINDINGS
@@ -277,6 +446,7 @@ def _compliance_props(judged) -> dict:
     return {
         "compliance": worst[2].category,
         "compliance-detail": worst[2].reason,
+        "cnsa-status": worst[2].cnsa_status,
     }
 
 
@@ -295,14 +465,7 @@ def _looks_like_private_key(data: bytes) -> bool:
     return b"PRIVATE KEY" in data
 
 
-def _cert_asset(path: Path, data: bytes, items: list) -> Asset | None:
-    try:
-        if b"BEGIN" in data:
-            cert = x509.load_pem_x509_certificate(data)
-        else:
-            cert = x509.load_der_x509_certificate(data)
-    except Exception:
-        return None
+def _certificate_asset(path: Path, cert: x509.Certificate, items: list) -> Asset:
     info = certmod.inspect_cert(cert)
     fp = hashlib.sha256(cert.public_bytes(Encoding.DER)).hexdigest()
     props = {
@@ -338,6 +501,14 @@ def _cert_asset(path: Path, data: bytes, items: list) -> Asset | None:
     props.update(_compliance_props(judged))
     return Asset(str(path), "certificate", info.subject or path.name,
                  props, findings)
+
+
+def _cert_assets(path: Path, data: bytes, items: list) -> list[Asset]:
+    try:
+        certs = pki.load_pem_certs(data)
+    except (pki.ChainError, ValueError):
+        return []
+    return [_certificate_asset(path, cert, items) for cert in certs]
 
 
 def _pq_status(key_algorithm: str) -> str:
@@ -788,17 +959,14 @@ def inventory(root: str | Path) -> InventoryReport:
         except OSError as exc:
             rep.errors.append(f"{path}: {exc}")
             continue
+        assets: list[Asset] = []
         asset = None
         if kind in ("cert-or-key", "key-sniff", "cert-sniff"):
-            if kind == "key-sniff" or (
-                _looks_like_private_key(data)
-                and not _looks_like_pem_cert(data)
-            ):
-                asset = _key_asset(path, data, items)
-            else:
-                asset = _cert_asset(path, data, items)
-                if asset is None and _looks_like_private_key(data):
-                    asset = _key_asset(path, data, items)
+            assets.extend(_cert_assets(path, data, items))
+            if _looks_like_private_key(data):
+                key_asset = _key_asset(path, data, items)
+                if key_asset is not None:
+                    assets.append(key_asset)
         elif kind in ("config", "ssh-config", "ssh-keylist", "manifest",
                       "maybe-config"):
             text = data.decode("utf-8", errors="replace")
@@ -815,7 +983,9 @@ def inventory(root: str | Path) -> InventoryReport:
                     asset = _ssh_config_asset(path, items, text)
                 elif _has_config_directives(text):
                     asset = _config_asset(path, items, text)
-        if asset is not None:
+            if asset is not None:
+                assets.append(asset)
+        for asset in assets:
             rep.assets.append(asset)
             rep.findings.extend(asset.findings)
     rep.compliance_items = items

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass, field
 
 from . import cert as certmod
+from . import policy
 from . import tls as tlsmod
 
 PQ_GROUPS = ("X25519MLKEM768", "SecP256r1MLKEM768")
@@ -40,7 +42,54 @@ def _finding(rule, severity, message):
     return {"rule": rule, "severity": severity, "message": message}
 
 
-def scan_cert_pem(pem: str, target: str) -> tuple[dict, list[dict]]:
+def _host_from_target(target: str) -> str:
+    if target.startswith("["):
+        end = target.find("]")
+        return target[1:end] if end != -1 else target
+    if target.count(":") == 1:
+        host, maybe_port = target.rsplit(":", 1)
+        if maybe_port.isdigit():
+            return host
+    return target
+
+
+def _dnsname_match(pattern: str, hostname: str) -> bool:
+    pattern = pattern.rstrip(".").lower()
+    hostname = hostname.rstrip(".").lower()
+    if not pattern or not hostname:
+        return False
+    if pattern.startswith("*."):
+        suffix = pattern[2:]
+        if not suffix or "*" in suffix:
+            return False
+        prefix = hostname[: -len(suffix)].rstrip(".")
+        return hostname.endswith("." + suffix) and prefix and "." not in prefix
+    return pattern == hostname and "*" not in pattern
+
+
+def hostname_matches(info: certmod.CertInfo, hostname: str) -> bool:
+    """RFC 6125-style SAN matching for DNS names and IP literals."""
+    host = hostname.strip().strip("[]")
+    if not host:
+        return False
+    try:
+        host_ip = ipaddress.ip_address(host)
+    except ValueError:
+        host_ip = None
+    if host_ip is not None:
+        for value in info.san_ips:
+            try:
+                if ipaddress.ip_address(value) == host_ip:
+                    return True
+            except ValueError:
+                continue
+        return False
+    return any(_dnsname_match(pattern, host) for pattern in info.san_dns)
+
+
+def scan_cert_pem(
+    pem: str, target: str, hostname: str | None = None
+) -> tuple[dict, list[dict]]:
     findings: list[dict] = []
     try:
         info = certmod.inspect_pem(pem)
@@ -48,6 +97,7 @@ def scan_cert_pem(pem: str, target: str) -> tuple[dict, list[dict]]:
         return {}, [
             _finding("CERT-PARSE", "high", f"certificate parse failed: {exc}")
         ]
+    verdict = policy.classify(info.key_algorithm, info.key_size)
     cert_dict = {
         "subject": info.subject,
         "issuer": info.issuer,
@@ -60,9 +110,20 @@ def scan_cert_pem(pem: str, target: str) -> tuple[dict, list[dict]]:
         "key_size": info.key_size,
         "self_signed": info.self_signed,
         "is_ca": info.is_ca,
+        "compliance": verdict.category,
+        "cnsa_status": verdict.cnsa_status,
     }
     for f in info.findings:
         findings.append(_finding(f.rule, f.severity, f.message))
+    expected = hostname if hostname is not None else _host_from_target(target)
+    if expected and not hostname_matches(info, expected):
+        findings.append(
+            _finding(
+                "CERT-NAME-MISMATCH",
+                "high",
+                f"certificate SAN does not cover {expected}",
+            )
+        )
     return cert_dict, findings
 
 
@@ -138,7 +199,9 @@ def scan_target(host: str, port: int = 443, do_probe: bool = True) -> ScanReport
     if tls.cert_error:
         rep.errors.append(f"cert fetch: {tls.cert_error}")
     if tls.cert_pem:
-        rep.cert, cert_findings = scan_cert_pem(tls.cert_pem, rep.target)
+        rep.cert, cert_findings = scan_cert_pem(
+            tls.cert_pem, rep.target, hostname=host
+        )
         rep.findings.extend(cert_findings)
     rep.findings.extend(analyze_protocols(tls.protocols, tls.groups))
     return rep

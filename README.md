@@ -1,94 +1,85 @@
 # pq-audit
 
-TLS posture scanner with a post-quantum focus. It probes endpoints at
-handshake level. Reports cover protocol versions and certificate
-details. Supported groups and hybrid ML-KEM key agreement are
-included. Output feeds a personal inventory of where the operator's
-traffic still depends on classical-only cryptography.
+pq-audit is a TLS posture scanner with a post-quantum focus. Endpoint probing runs at handshake level. Certificate inspection and chain validation are included. Filesystem inventory covers cryptographic material on disk. Output is aimed at migration work driven by NSA advisory PP-26-4956 and the harvest-now-decrypt-later risk model.
 
-Authorized targets are the operator's own infrastructure plus a
-configurable watchlist. See THREAT_MODEL.md for scope and attacker
-model.
+Use it only on infrastructure you own or are authorized to assess. The probe sends normal TLS ClientHello messages and does not exploit services. See `THREAT_MODEL.md` for scope and data-handling assumptions.
 
 ## Status
 
-Early. The scanner CLI and certificate checks are implemented with
-tests. Group probing is covered by a local openssl s_server fixture.
-Scheduled rescans are planned.
+Early research tooling. Endpoint scans have regression tests. Certificate inspection has regression tests. Chain validation has regression tests. Watchlist scans have regression tests. CycloneDX inventory output has regression tests. Group probing depends on the groups supported by the local OpenSSL build.
 
-## Layout
-
-```tree
-pqaudit/
-  scan.py      endpoint probing orchestration
-  tls.py       openssl s_client group and version probes
-  cert.py      certificate parsing, checks, PQC OID detection
-  pki.py       PEM bundles, trust stores, chain validation
-  policy.py    NSA PP-26-4956 / CNSA algorithm classification
-  report.py    findings and HNDL exposure rating
-  cbom.py      directory inventory to CBOM JSON
-  cli.py       `pq-audit scan|cert|chain|inventory`
-tests/         pytest suite with local TLS fixtures
-reports/       (gitignored) scan output
-```
-
-## Usage
+## Install
 
 ```bash
-pq-audit scan example.com:443
+python -m pip install -e .
+```
+
+The package installs both `pq-audit` and `pqaudit`. Python 3.11 or newer is required.
+
+## Commands
+
+```bash
+pq-audit scan example.com
+pq-audit scan example.com:8443 --json reports/example.json
 pq-audit scan --watchlist hosts.txt --json reports/$(date +%F).jsonl
 pq-audit cert server.pem
-pq-audit chain fullchain.pem --root roots.pem
+pq-audit chain fullchain.pem --root roots.pem --name example.com
 pq-audit inventory /etc/ssl --json cbom.json
 ```
 
-`chain` validates a certificate bundle against trust anchors. The first
-PEM block is the leaf and later blocks are presented as intermediates.
-Anchors come from `--root` PEM files or `--ca-dir` directories. The
-certifi bundle loads by default. Path validation enforces signatures
-and the validity window. Name constraints and extended key usage are
-checked for the server or client role under test. `--name` overrides
-the expected DNS name.
+Watchlist files contain one target per line. Blank lines and lines starting with `#` are ignored. Watchlist JSON output is JSON Lines, one scan object per target.
 
-`cert` reports the certificate's extensions and identifies
-post-quantum algorithms by their NIST CSOR object identifiers.
+`scan` reports protocol versions and cipher suites. It records negotiated groups. Certificate posture and hostname coverage are included. Deprecated protocol acceptance is flagged. ML-KEM hybrid group support is reported.
 
-`inventory` walks a directory and writes a Cryptographic Bill of
-Materials document. It classifies certificates and private keys,
-including OpenSSH key blobs and passphrase-encrypted keys. It reads
-TLS configuration and binaries. SSH material comes from ssh_config
-algorithm lists and from OpenSSH key files. Key types come from
-authorized_keys and known_hosts, with.pub files handled the same
-way. Dependency manifests such as requirements.txt and
-package.json are searched for crypto packages, with a note on
-which carry post-quantum support.
+`cert` reports key usage and extended key usage. Name constraints are included. Signature and public-key algorithms are shown. Validity state is checked. Policy category and CNSA alignment are included.
 
-Every discovered algorithm name is classified against the NSA
-PP-26-4956 non-compliance list and the CNSA transition tiers.
+`chain` validates a PEM bundle against trust anchors. The first certificate is the leaf. Later certificates are presented intermediates. Anchors can come from a `--root` file. A `--ca-dir` directory is also accepted. Certifi is used when no anchor is supplied. Validation covers signatures and validity time. Name constraints and hostname matching are checked. Extended key usage is checked for the selected server or client role.
 
-| Category | Algorithms |
+`inventory` walks a directory and writes a CycloneDX 1.6 CBOM. Certificates and private keys become cryptographic assets. Configuration-derived algorithm names become algorithm or protocol components. CycloneDX-valid output uses namespaced properties for pqaudit-specific findings and compliance details.
+
+## Policy model
+
+The scanner separates triage category from exact NSA alignment. The triage category is a broad operational signal. `cnsa_status` is the stricter PP-26-4956 interpretation.
+
+| Category | Meaning |
 |---|---|
-| `pqc` | ML-KEM, ML-DSA, SLH-DSA, HashML-DSA, XMSS, LMS, Kyber, Dilithium, Falcon, hybrid groups |
-| `acceptable` | P-384, P-521, ffdhe3072, AES-256-GCM, ChaCha20-Poly1305, SHA-256, SHA-384, SHA-512, TLSv1.2, TLSv1.3 |
-| `flagged` | P-256, other non-CNSA curves, X25519, EdDSA, DSA, RSA-2048, DH-2048, BLS12-381, GOST, SM2 |
-| `deprecated` | Sub-2048 RSA and DH groups, sub-224-bit curves, SHA-1, MD5, RC4 suites, DES, 3DES, EXPORT, NULL, anon suites, SSLv3, TLSv1.0, TLSv1.1 |
-| `unknown` | names matching no known family |
+| `pqc` | Post-quantum material is present. This includes hybrid groups and non-CNSA parameter sets. |
+| `acceptable` | Transitional or modern cryptography with no known break. This category makes no compliance assertion. |
+| `flagged` | Quantum-vulnerable or non-CNSA material that PP-26-4956 migration work should prioritize. |
+| `deprecated` | Broken or obsolete independent of the quantum transition. |
+| `unknown` | The name does not match a known family. |
 
-The JSON output carries a `compliance` rollup counting algorithm
-references per category. `compliance-items` records each classified
-algorithm with its path and reason. RSA names resolve through the
-measured key size when a certificate supplies one. At 3072 bits or
-more the verdict is `acceptable`. From 2048 through 3071 it is
-`flagged`. Below that it is `deprecated`. A bare RSA name with no
-measured size stays `flagged`. Findings flag deprecated protocol
-directives and weak ciphers. Non-compliant algorithms produce
-`CBOM-NONCOMPLIANT-ALGO` findings. Old crypto libraries and
-encrypted keys keep their dedicated checks. The summary answers
-whether the tree contains post-quantum material.
+| `cnsa_status` | Meaning |
+|---|---|
+| `cnsa2-approved` | Exact CNSA 2.0 algorithm and parameter. Examples are ML-KEM-1024 and ML-DSA-87. AES-256 is included. SHA-384 and SHA-512 are included. |
+| `cnsa2-restricted` | CNSA 2.0 material limited to specific uses. LMS and XMSS are restricted to firmware & software signing. |
+| `rfc10024-hybrid` | TLS 1.3 hybrid key agreement using an RFC 10024 classical plus ML-KEM combination. |
+| `cnsa1-approved` | Exact CNSA 1.0 transitional algorithm and parameter. Examples are RSA-3072 and P-384. |
+| `not-cnsa-listed` | Real cryptography outside the listed CNSA suites. Examples are ML-KEM-768, ML-DSA-65, SLH-DSA, AES-128, SHA-256, and P-521. |
+| `non-compliant` | Algorithm families called out for replacement under the advisory. |
+| `deprecated` | Broken or obsolete algorithms and protocols. |
+| `not-applicable` | Protocol versions. These are outside algorithm approval decisions. |
+| `unknown` | Insufficient information to classify alignment. |
 
-## Findings
+The distinction matters. ML-KEM-768 is post-quantum material, but PP-26-4956 lists ML-KEM-1024 as the CNSA 2.0 parameter. P-521 is treated cautiously because the advisory appendix lists P-384 while its examples exclude P-521 from the curves called out for replacement.
 
-Each finding names the endpoint and the check that fired. The observed
-value and exposure rating are included. Ratings weigh secret lifetime
-against handshake strength so long-lived internal services rank above
-throwaway public endpoints.
+## Output handling
+
+Reports can contain internal hostnames. File paths may appear in inventory output. Certificate subjects may appear in scan output. Key metadata may appear in both outputs. Keep reports inside the trust boundary unless those values are safe to share. The CBOM does not include private key material.
+
+## Limitations
+
+- A completed group probe proves capability for that probe. Deployment share requires separate measurement.
+- Certificate signature readiness and key-exchange readiness are separate migration problems.
+- openssl probing depends on the local OpenSSL version and build options.
+- Filesystem inventory is static evidence. It does not prove which algorithms a running service negotiates.
+- The CBOM is evidence for migration planning. It is not a compliance certification.
+
+## Development
+
+```bash
+python -m pip install -e '.[dev]'
+pytest -q
+```
+
+The test suite uses local `openssl s_server` fixtures and synthetic certificate hierarchies. CI runs the suite on Python 3.11 through 3.14.

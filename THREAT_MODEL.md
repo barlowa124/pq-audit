@@ -1,76 +1,43 @@
-# pq-audit threat model
+# Threat model
 
-## Scope
+## Purpose
 
-pq-audit scans TLS endpoints and reports cryptographic posture. Checks
-cover protocol versions and certificate details. Supported groups get
-probed, along with hybrid post-quantum key agreement such as
-X25519MLKEM768. The motivation is harvest-now-decrypt-later.
-Long-lived secrets need post-quantum-safe key exchange today.
+pq-audit measures visible TLS and cryptographic posture. It supports migration planning for systems whose confidentiality lifetime can extend into the cryptographically relevant quantum era. It is an audit aid. Program owners remain responsible for authorization. Interpretation and remediation also remain owner responsibilities.
 
-The operator follows the post-quantum migration and wants a personal
-inventory of where traffic still relies on classical-only handshakes.
+## Authorized use
 
-Authorized targets are services on the operator's own infrastructure
-and endpoints the operator runs credentials for. A configurable
-watchlist may include public services. Probing stays at handshake
-level. That means a ClientHello and a certificate fetch, which is what
-any browser does on connect. No exploitation and no vulnerability
-scanning happen beyond handshake metadata.
+Run scans only against infrastructure you own or are authorized to assess. A scan creates ordinary TLS connections. Rates are low because each endpoint receives a small fixed matrix of probes. Even low-rate scanning can violate a provider or network policy without authorization.
 
-Out of scope are attacking endpoints and decrypting traffic.
-Certificate issuance and mitigation deployment are also out. The tool
-reports. The operator decides.
+## Adversaries considered
+
+The primary adversary records encrypted traffic now and stores it for later decryption. Quantum-vulnerable key establishment is the target. X25519 and ECDH are examples. RSA key transport and finite-field DH are also examples. A second adversary exploits weak or obsolete cryptography during the current lifetime of the system. Operational misuse is also in scope. Expired certificates and wrong hostnames are examples. Weak CA constraints and unintended deprecated protocol acceptance are also examples.
 
 ## Assets
 
-- **Long-term confidentiality.** Data encrypted today under
-  classical-only key exchange is exposed to future quantum
-  decryption.
-- **Certificate integrity.** Expired certificates break trust. So do
-  self-signed or wrong-host ones, regardless of algorithm strength.
-- **Own-service posture.** Which of the operator's endpoints still
-  negotiate classical-only groups.
+Session confidentiality is the primary asset. Server identity and certificate-chain integrity are also assets. Inventory confidentiality matters because output can disclose internal hostnames and paths. Private keys are sensitive assets and are never copied into reports.
 
-## Trust boundaries
+## Security properties
 
-1. **Network handshake.** ClientHello and ServerHello both cross the
-   wire. Scanner and endpoint are the two parties. All fields are
-   remote-controlled.
-2. **Certificate chain.** Parsed with the `cryptography` library. A
-   malicious certificate is just data to the parser.
-3. **Report output.** Findings can reveal internal hostnames, so
-   reports stay on local disk.
+The scanner leaves session plaintext inaccessible. Private keys are not exercised. Protocol implementations are not exploited. Output records handshake outcomes. Certificate metadata and filesystem evidence are recorded. Policy classifications are included.
 
-## Checks
+Certificate self-signed status requires subject equality and a valid signature under the certificate public key. Hostname evaluation uses DNS SAN matching for hostnames and IP SAN matching for IP literals. Chain validation can use explicit trust anchors. A CA directory can also be used. Certifi is the default source.
 
-- **Protocol floor.** TLS 1.2 is the minimum. Flag acceptance of TLS
-  1.0 or 1.1.
-- **Certificate.** Checks cover the key type and curve. Key size and
-  expiry get checked too. SAN coverage and signature algorithm round
-  it out. Flag SHA-1 or MD5 signatures.
-- **Key exchange.** Check whether the server accepts X25519MLKEM768
-  or another ML-KEM hybrid. Note which classical groups remain, such
-  as secp256r1 or FFDHE.
-- **Cipher suites.** Flag static RSA key transport. CBC-mode suites
-  and NULL or EXPORT entries also get flagged.
-- **HNDL exposure rating** per endpoint based on secret lifetime and
-  handshake strength.
+## Limits
 
-## Known limitations
+A scan reflects the path and OpenSSL build used by the scanner. It does not represent every client or every edge location. A completed probe proves capability for that probe. It does not measure traffic share. Static inventory shows what exists on disk. Runtime negotiation can differ.
 
-- A handshake shows what the server offers. What clients negotiate
-  depends on client-side configuration.
-- Post-quantum support is rolling out, so absence today is a data
-  point. Re-scan on a schedule.
-- Group probing shells out to openssl s_client and is best-effort
-  across versions.
+The scanner is not a certification authority. `cnsa_status` is a deterministic mapping from names and parameters observed by the tool. Implementation correctness requires separate evaluation. Side-channel resistance and key generation quality also require separate evaluation. Organizational approval remains outside the tool.
 
-## Validation cases
+## Data handling
 
-1. A local test server with a known openssl config must produce the
-   expected flags.
-2. An endpoint offering X25519MLKEM768 must not be flagged as
-   classical-only.
-3. A certificate signed with SHA-1 must flag the signature check.
-4. TLS 1.0 acceptance must flag the protocol floor.
+Reports may contain hostnames and certificate subjects. File paths and public-key metadata may also appear. Policy findings are included. Store reports with the same care as other infrastructure inventory. Redact reports before sharing outside the authorized boundary.
+
+Private-key files may be inspected to identify type and size. Key bytes are not copied into output. Encrypted private keys are marked as encrypted when detected. Malformed or unsupported files become parse errors.
+
+## Supply-chain and execution considerations
+
+The scanner uses Python. It also uses the cryptography package and certifi. The local OpenSSL executable performs probes. Results depend on those components. Install from trusted package sources. Review dependency updates. The OpenSSL version and supported groups should be recorded with scan results.
+
+## Failure behavior
+
+A failed handshake is evidence of non-support only after network failure and scanner limitations are excluded. Verification failure is distinguished from connection failure where OpenSSL exposes enough detail. Scan operators should confirm important negatives with a second independent method.

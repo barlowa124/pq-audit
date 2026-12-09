@@ -8,8 +8,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import (
+    dsa,
+    ec,
+    ed25519,
+    ed448,
+    padding,
+    rsa,
+)
 
 WEAK_SIG_HASHES = {hashes.SHA1}
 MIN_RSA_BITS = 2048
@@ -104,6 +112,48 @@ def inspect_pem(pem: str) -> CertInfo:
     return inspect_cert(x509.load_pem_x509_certificate(pem.encode()))
 
 
+def _self_signature_verifies(cert: x509.Certificate) -> bool:
+    """Verify the certificate signature with its own subject public key."""
+    pub = cert.public_key()
+    try:
+        if isinstance(pub, rsa.RSAPublicKey):
+            hash_alg = cert.signature_hash_algorithm
+            if hash_alg is None:
+                return False
+            pad = cert.signature_algorithm_parameters
+            if pad is None:
+                pad = padding.PKCS1v15()
+            pub.verify(
+                cert.signature,
+                cert.tbs_certificate_bytes,
+                pad,
+                hash_alg,
+            )
+        elif isinstance(pub, ec.EllipticCurvePublicKey):
+            hash_alg = cert.signature_hash_algorithm
+            if hash_alg is None:
+                return False
+            pub.verify(
+                cert.signature,
+                cert.tbs_certificate_bytes,
+                ec.ECDSA(hash_alg),
+            )
+        elif isinstance(pub, dsa.DSAPublicKey):
+            hash_alg = cert.signature_hash_algorithm
+            if hash_alg is None:
+                return False
+            pub.verify(cert.signature, cert.tbs_certificate_bytes, hash_alg)
+        elif isinstance(pub, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
+            pub.verify(cert.signature, cert.tbs_certificate_bytes)
+        elif type(pub).__name__.startswith(("MLDSA", "SLHDSA")):
+            pub.verify(cert.signature, cert.tbs_certificate_bytes)
+        else:
+            return False
+    except (InvalidSignature, TypeError, ValueError):
+        return False
+    return True
+
+
 def inspect_cert(cert: x509.Certificate) -> CertInfo:
     info = CertInfo(
         subject=cert.subject.rfc4514_string(),
@@ -112,7 +162,9 @@ def inspect_cert(cert: x509.Certificate) -> CertInfo:
             cert.signature_algorithm_oid, "_name",
             str(cert.signature_algorithm_oid),
         ),
-        self_signed=cert.subject == cert.issuer,
+        self_signed=(
+            cert.subject == cert.issuer and _self_signature_verifies(cert)
+        ),
     )
 
     try:
