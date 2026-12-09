@@ -497,3 +497,45 @@ class TestFourthPassRegressions:
             "inventory", str(tmp_path),
             "--json", str(tmp_path / "nope" / "out.json"),
         ]) == 2
+
+
+class TestFifthPassRegressions:
+    def test_duplicate_bom_refs_made_unique(self, tmp_path):
+        key = rsa.generate_private_key(65537, 2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "b.local")])
+        now = dt.datetime.now(dt.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name).issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=365))
+            .sign(key, hashes.SHA256())
+        )
+        pem = cert.public_bytes(serialization.Encoding.PEM)
+        (tmp_path / "bundle.pem").write_bytes(pem + pem)
+        doc = cbom.inventory(tmp_path).to_dict()
+        refs = [c["bom-ref"] for c in doc["components"]]
+        assert len(refs) == len(set(refs))
+
+    def test_unparseable_pem_records_error(self, tmp_path):
+        (tmp_path / "garbage.pem").write_bytes(
+            b"-----BEGIN CERTIFICATE-----\n!!!notb64!!!\n"
+            b"-----END CERTIFICATE-----\n")
+        rep = cbom.inventory(tmp_path)
+        assert any("garbage.pem" in e for e in rep.errors)
+
+    def test_oversize_pem_skipped_without_read(self, tmp_path):
+        p = tmp_path / "huge.pem"
+        with open(p, "wb") as fh:
+            fh.truncate(cbom.MAX_BINARY_BYTES + 1)
+        rep = cbom.inventory(tmp_path)
+        assert rep.files_scanned == 0
+        assert any("huge.pem" in e for e in rep.errors)
+
+    @pytest.mark.parametrize("algo", [
+        "MLKEM768PrivateKey", "mlkem768x25519-sha256", "ML-DSA-65",
+    ])
+    def test_pq_status_compact_names(self, algo):
+        assert cbom._pq_status(algo) == "post-quantum"

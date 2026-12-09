@@ -52,8 +52,8 @@ _DEPRECATED_SUBSTRINGS = (
     "sha1", "md5", "rc4", "rc2", "blowfish", "idea", "cast5",
 )
 _DEPRECATED_TOKENS = {
-    "des", "3des", "desede", "des3", "null", "enull", "export",
-    "exp", "anon", "adh", "aeadh",
+    "des", "3des", "desede", "des3", "threedes", "null", "enull", "export",
+    "exp", "anon", "adh", "aeadh", "bf",
 }
 _DEPRECATED_DH_RE = re.compile(r"group[125](?![0-9])")
 _DH_SMALL_RE = re.compile(r"(?:ffdhe|dh)(512|768|1024|1536)")
@@ -116,13 +116,14 @@ def _has_pq_material(n: str, toks: set[str]) -> bool:
 _CIPHER_NAME_PREFIXES = (
     "aes", "aria", "camellia", "seed", "idea", "blowfish",
     "cast5", "twofish", "serpent", "sm4", "chacha",
-    "rc2", "rc4", "rc5", "des", "3des",
+    "rc2", "rc4", "rc5", "des", "3des", "threedes", "salsa",
 )
 _CIPHER_DEPRECATED_TOKENS = _DEPRECATED_TOKENS | {
     "md5", "sha1", "sha", "ssl", "sslv2", "sslv3",
+    "rc4", "rc2", "idea", "blowfish", "cast5",
 }
 _MODERN_PRIMITIVE_PREFIXES = (
-    "aes", "aria", "camellia", "chacha", "poly1305", "gcm",
+    "aes", "aria", "camellia", "chacha", "salsa", "poly1305", "gcm",
     "ccm", "cbc", "ctr", "cfb", "ofb", "hmac", "sha2",
     "sha3", "hkdf", "argon2", "scrypt", "pbkdf2", "bcrypt",
 )
@@ -292,12 +293,31 @@ def _classify(name: str, key_size: int = 0) -> Verdict:
     return Verdict("unknown", "unrecognized algorithm")
 
 
+_RSA_NAME_SIZES = {
+    "1024", "1536", "2048", "3072", "4096", "6144", "7680", "8192",
+    "16384",
+}
+
+
+def _name_key_size(name: str) -> int:
+    """RSA size encoded in the name itself, e.g. RSA-4096.
+
+    The digest must follow ``rsa`` directly in the normalized name,
+    so signature schemes like rsa-sha2-512 do not read as RSA-512.
+    """
+    m = re.search(r"rsa(\d{4,5})(?!\d)", _norm(name))
+    if m and m.group(1) in _RSA_NAME_SIZES:
+        return int(m.group(1))
+    return 0
+
+
 def _is_rfc10024_hybrid(n: str) -> bool:
     return any(
         s in n
         for s in (
             "x25519mlkem768",
             "secp256r1mlkem768",
+            "p256mlkem768",
             "secp384r1mlkem1024",
             "mlkem768x25519",
             "mlkem1024x25519",
@@ -343,7 +363,9 @@ def _cnsa_status(name: str, key_size: int, verdict: Verdict) -> str:
     # and protocol versions. Only exact parameter matches are marked as
     # approved; everything else remains a factual inventory item rather
     # than a compliance assertion.
-    if "rsa" in n:
+    if re.fullmatch(r"(?:ssh)?rsa\d*", n):
+        # Pure RSA names only. Cipher suites containing RSA fall
+        # through to the suite checks below, not "unknown".
         return "cnsa1-approved" if key_size >= 3072 else "unknown"
     if any(s in n for s in _DH_ACCEPT_SUBSTRINGS):
         return "cnsa1-approved"
@@ -379,6 +401,8 @@ def _cnsa_status(name: str, key_size: int, verdict: Verdict) -> str:
 
 def classify(name: str, key_size: int = 0) -> Verdict:
     """Classify one algorithm and annotate exact CNSA alignment."""
+    if not key_size:
+        key_size = _name_key_size(name)
     verdict = _classify(name, key_size)
     verdict.cnsa_status = _cnsa_status(name, key_size, verdict)
     return verdict

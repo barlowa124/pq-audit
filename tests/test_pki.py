@@ -401,3 +401,11 @@ class TestFourthPassRegressions:
         assert res.ok, res.error
         res2 = pki.verify_chain(leaf_ip, [], [root])
         assert res2.ok, res2.error
+
+    def test_bracketed_ip_name(self):
+        # --name "[2001:db8::1]" must parse as an IP literal, not DNS.
+        from cryptography.x509 import verification
+
+        _, _, _, _, leaf = TestChainVerify()._fixture()
+        subj = pki._subject_for(leaf, "[2001:db8::1]")
+        assert isinstance(subj, verification.IPAddress)

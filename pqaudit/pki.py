@@ -115,10 +115,14 @@ def _subject_for(
     cert: x509.Certificate, name: str | None
 ) -> verification.Subject:
     if name:
+        # Accept bracketed IPv6 literals, matching scan target syntax.
+        candidate = name.strip()
+        if candidate.startswith("[") and candidate.endswith("]"):
+            candidate = candidate[1:-1]
         try:
-            return verification.IPAddress(ipaddress.ip_address(name))
+            return verification.IPAddress(ipaddress.ip_address(candidate))
         except ValueError:
-            return verification.DNSName(name)
+            return verification.DNSName(candidate)
     try:
         san = cert.extensions.get_extension_for_class(
             x509.SubjectAlternativeName
@@ -129,7 +133,7 @@ def _subject_for(
         ips = san.get_values_for_type(x509.IPAddress)
         if ips:
             return verification.IPAddress(ips[0])
-    except x509.ExtensionNotFound:
+    except (x509.ExtensionNotFound, x509.DuplicateExtension):
         pass
     cn = cert.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
     if cn:

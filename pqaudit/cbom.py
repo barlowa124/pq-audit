@@ -362,6 +362,15 @@ class InventoryReport:
             components.append(
                 _algorithm_component(by_algorithm[key], sources[key])
             )
+        # A bundle file holding two certificates yields two assets with
+        # the same path-derived bom-ref. CycloneDX bom-refs must be
+        # unique, so suffix repeats.
+        seen_refs: dict[str, int] = {}
+        for comp in components:
+            ref = comp["bom-ref"]
+            seen_refs[ref] = seen_refs.get(ref, 0) + 1
+            if seen_refs[ref] > 1:
+                comp["bom-ref"] = f"{ref}/{seen_refs[ref]}"
 
         properties = [
             _nx_prop("pqaudit:source-root", self.root),
@@ -525,9 +534,13 @@ def _cert_assets(path: Path, data: bytes, items: list) -> list[Asset]:
 
 def _pq_status(key_algorithm: str) -> str:
     a = key_algorithm.lower()
-    if "ml-kem" in a or "ml-dsa" in a or "slh" in a or "sphincs" in a:
+    n = re.sub(r"[^a-z0-9]", "", a)
+    # Compact type names (MLKEM768PrivateKey, mlkem768x25519-sha256)
+    # carry no hyphens, so match PQ material on the normalized name.
+    if any(s in n for s in ("mlkem", "mldsa", "slhdsa", "sphincs", "kyber")):
         return "post-quantum"
-    if "rsa" in a or "ec-" in a or "ed25519" in a or "dsa" in a:
+    if "rsa" in a or "ec-" in a or "ed25519" in a or "ed448" in a \
+            or "dsa" in a or "x25519" in a or "x448" in a:
         return "classical (HNDL-exposed)"
     return "unknown"
 
@@ -966,6 +979,10 @@ def inventory(root: str | Path) -> InventoryReport:
                 continue
         if kind in text_kinds and size > MAX_TEXT_BYTES:
             continue
+        if kind == "cert-or-key" and size > MAX_BINARY_BYTES:
+            rep.errors.append(
+                f"{path}: exceeds {MAX_BINARY_BYTES} byte cap; skipped")
+            continue
         rep.files_scanned += 1
         if kind == "binary":
             asset = _binary_asset(path)
@@ -985,6 +1002,12 @@ def inventory(root: str | Path) -> InventoryReport:
                 key_asset = _key_asset(path, data, items)
                 if key_asset is not None:
                     assets.append(key_asset)
+            if not assets and (
+                _looks_like_pem_cert(data) or _looks_like_private_key(data)
+            ):
+                rep.errors.append(
+                    f"{path}: no parseable certificate or private key "
+                    "material")
         elif kind in ("config", "ssh-config", "ssh-keylist", "manifest",
                       "maybe-config"):
             text = data.decode("utf-8", errors="replace")
