@@ -8,6 +8,7 @@ import sys
 
 from . import cbom
 from . import pki
+from . import policy
 from .cert import CertError, inspect_cert, load_cert
 from .scan import scan_cert_pem, scan_target
 
@@ -41,8 +42,19 @@ def _print_report(rep) -> None:
         print(f"  [error ] {e}", file=sys.stderr)
 
 
+def _validate_host_port(host: str, port: int | None, target: str) -> None:
+    if not host or not host.strip():
+        raise ValueError(f"empty host in {target!r}")
+    if any(ch.isspace() for ch in host):
+        raise ValueError(f"whitespace in host in {target!r}")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"port out of range in {target!r}")
+
+
 def _split_hostport(target: str) -> tuple[str, int | None]:
     """Split host[:port], handling [v6]:port and bare IPv6."""
+    if not target:
+        raise ValueError("empty target")
     if target.startswith("["):
         end = target.find("]")
         if end == -1:
@@ -51,27 +63,55 @@ def _split_hostport(target: str) -> tuple[str, int | None]:
         rest = target[end + 1 :]
         if rest.startswith(":"):
             try:
-                return host, int(rest[1:])
+                port = int(rest[1:])
             except ValueError:
                 raise ValueError(f"bad port in {target!r}") from None
+            _validate_host_port(host, port, target)
+            return host, port
         if rest:
             raise ValueError(f"junk after IPv6 literal in {target!r}")
+        _validate_host_port(host, None, target)
         return host, None
     if target.count(":") == 1:
         host, p = target.rsplit(":", 1)
         try:
-            return host, int(p)
+            port = int(p)
         except ValueError:
             raise ValueError(f"bad port in {target!r}") from None
+        _validate_host_port(host, port, target)
+        return host, port
+    _validate_host_port(target, None, target)
     return target, None
+
+
+def _read_watchlist(path: str) -> list[str]:
+    targets: list[str] = []
+    with open(path, encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, 1):
+            value = line.strip()
+            if not value or value.startswith("#"):
+                continue
+            try:
+                _split_hostport(value)
+            except ValueError as exc:
+                raise ValueError(f"{path}:{lineno}: {exc}") from exc
+            targets.append(value)
+    if not targets:
+        raise ValueError(f"no scan targets in {path}")
+    return targets
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pqaudit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("scan", help="audit a TLS endpoint")
-    sp.add_argument("target", help="host or host:port")
+    sp = sub.add_parser("scan", help="audit TLS endpoints")
+    sp.add_argument("target", nargs="?", help="host or host:port")
+    sp.add_argument(
+        "--watchlist",
+        metavar="FILE",
+        help="file of host or host:port targets, one per line",
+    )
     sp.add_argument("--port", type=int, default=None)
     sp.add_argument("--no-probe", action="store_true")
     sp.add_argument("--json", metavar="FILE")
@@ -131,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         except (CertError, ValueError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+        verdict = policy.classify(info.key_algorithm, info.key_size)
         payload = {
             "subject": info.subject,
             "issuer": info.issuer,
@@ -142,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
             "key_size": info.key_size,
             "self_signed": info.self_signed,
             "is_ca": info.is_ca,
+            "compliance": verdict.category,
+            "cnsa_status": verdict.cnsa_status,
             "key_usage": info.key_usage,
             "extended_key_usage": info.extended_key_usage,
             "name_constraints": info.name_constraints,
@@ -225,19 +268,45 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, indent=2))
         return 0 if res.ok else 1
 
+    if args.target and args.watchlist:
+        print("error: pass either a target or --watchlist, not both", file=sys.stderr)
+        return 2
+    if not args.target and not args.watchlist:
+        print("error: scan requires a target or --watchlist", file=sys.stderr)
+        return 2
+    if args.port is not None and not 1 <= args.port <= 65535:
+        print("error: --port must be between 1 and 65535", file=sys.stderr)
+        return 2
     try:
-        host, inline_port = _split_hostport(args.target)
-    except ValueError as exc:
+        raw_targets = (
+            [args.target]
+            if args.target
+            else _read_watchlist(args.watchlist)
+        )
+        parsed = [_split_hostport(target) for target in raw_targets]
+    except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    port = args.port or inline_port or 443
-    rep = scan_target(host, port, do_probe=not args.no_probe)
+
+    reports = []
+    for host, inline_port in parsed:
+        port = args.port or inline_port or 443
+        reports.append(scan_target(host, port, do_probe=not args.no_probe))
     if args.json:
         with open(args.json, "w") as fh:
-            json.dump(rep.to_dict(), fh, indent=2)
+            if args.watchlist:
+                for rep in reports:
+                    fh.write(json.dumps(rep.to_dict(), separators=(",", ":")) + "\n")
+            else:
+                json.dump(reports[0].to_dict(), fh, indent=2)
     else:
-        _print_report(rep)
-    return 1 if any(f["severity"] == "high" for f in rep.findings) else 0
+        for index, rep in enumerate(reports):
+            if index:
+                print()
+            _print_report(rep)
+    return 1 if any(
+        f["severity"] == "high" for rep in reports for f in rep.findings
+    ) else 0
 
 
 if __name__ == "__main__":
