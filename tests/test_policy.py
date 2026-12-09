@@ -102,6 +102,34 @@ class TestUnknown:
         assert cat(name) == "unknown"
 
 
+class TestCNSAStatus:
+    def test_cnsa2_parameters_are_exact(self):
+        assert policy.classify("ML-KEM-1024").cnsa_status == "cnsa2-approved"
+        assert policy.classify("ML-DSA-87").cnsa_status == "cnsa2-approved"
+        assert policy.classify("ML-KEM-768").cnsa_status == "not-cnsa-listed"
+        assert policy.classify("ML-DSA-65").cnsa_status == "not-cnsa-listed"
+        assert policy.classify("SLH-DSA-SHA2-128s").cnsa_status == "not-cnsa-listed"
+
+    def test_hybrid_tls_groups_are_not_pure_cnsa2(self):
+        v = policy.classify("X25519MLKEM768")
+        assert v.category == "pqc"
+        assert v.cnsa_status == "rfc10024-hybrid"
+
+    def test_cnsa1_transitional_parameters(self):
+        assert policy.classify("RSA", 3072).cnsa_status == "cnsa1-approved"
+        assert policy.classify("RSA", 2048).cnsa_status == "non-compliant"
+        assert policy.classify("EC-secp384r1", 384).cnsa_status == "cnsa1-approved"
+        assert policy.classify("X25519").cnsa_status == "non-compliant"
+
+    def test_symmetric_and_hash_parameters(self):
+        assert policy.classify("aes256-gcm").cnsa_status == "cnsa2-approved"
+        assert policy.classify("TLS_AES_256_GCM_SHA384").cnsa_status == "cnsa2-approved"
+        assert policy.classify("AES256-SHA256").cnsa_status == "not-cnsa-listed"
+        assert policy.classify("AES128-CTR").cnsa_status == "not-cnsa-listed"
+        assert policy.classify("sha384").cnsa_status == "cnsa2-approved"
+        assert policy.classify("sha256").cnsa_status == "not-cnsa-listed"
+
+
 class TestReasons:
     def test_reason_present_for_known(self):
         v = policy.classify("ML-KEM-768")

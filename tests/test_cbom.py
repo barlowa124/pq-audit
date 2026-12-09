@@ -174,6 +174,40 @@ class TestInventory:
         asset = next(a for a in rep.assets if a.kind == "private-key")
         assert asset.path.endswith("id_ed25519")
 
+    def test_pem_bundle_inventories_every_certificate(self, tmp_path):
+        _key1, cert1 = _make_cert(cn="one.local")
+        _key2, cert2 = _make_cert(cn="two.local")
+        (tmp_path / "bundle.pem").write_bytes(
+            cert1.public_bytes(serialization.Encoding.PEM)
+            + cert2.public_bytes(serialization.Encoding.PEM)
+        )
+        rep = cbom.inventory(tmp_path)
+        certs = [
+            a for a in rep.assets
+            if a.kind == "certificate" and a.path.endswith("bundle.pem")
+        ]
+        assert len(certs) == 2
+        assert {a.properties["subject"] for a in certs} == {
+            "CN=one.local", "CN=two.local",
+        }
+
+    def test_combined_cert_key_pem_inventories_both(self, tmp_path):
+        key, cert = _make_cert()
+        key_pem = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+        (tmp_path / "combined.pem").write_bytes(
+            cert.public_bytes(serialization.Encoding.PEM) + key_pem
+        )
+        rep = cbom.inventory(tmp_path)
+        kinds = {
+            a.kind for a in rep.assets
+            if a.path.endswith("combined.pem")
+        }
+        assert {"certificate", "private-key"} <= kinds
+
     def test_empty_dir(self, tmp_path):
         rep = cbom.inventory(tmp_path)
         assert rep.assets == []
@@ -187,20 +221,34 @@ class TestInventory:
     def test_cbom_json_structure(self, fixture_dir):
         rep = cbom.inventory(fixture_dir)
         doc = rep.to_dict()
-        assert doc["bomFormat"] == "CBOM"
-        assert doc["specVersion"] == "1.0"
+        assert doc["bomFormat"] == "CycloneDX"
+        assert doc["specVersion"] == "1.6"
+        assert doc["serialNumber"].startswith("urn:uuid:")
+        assert doc["version"] == 1
         assert doc["components"]
-        comp = doc["components"][0]
-        assert comp["type"] == "crypto-asset"
-        assert {"name", "value"} <= set(comp["crypto_properties"][0])
-        assert doc["findings"]
+        crypto = next(
+            c for c in doc["components"]
+            if c["type"] == "cryptographic-asset"
+        )
+        assert "cryptoProperties" in crypto
+        assert crypto["cryptoProperties"]["assetType"] in {
+            "algorithm", "certificate", "protocol",
+            "related-crypto-material",
+        }
+        assert "findings" not in doc
+        assert "compliance" not in doc
+        finding_props = [
+            p for p in doc["properties"]
+            if p["name"].startswith("pqaudit:finding:")
+        ]
+        assert finding_props
 
     def test_write_cbom(self, fixture_dir, tmp_path):
         rep = cbom.inventory(fixture_dir)
         out = tmp_path / "cbom.json"
         cbom.write_cbom(rep, out)
         doc = json.loads(out.read_text())
-        assert doc["bomFormat"] == "CBOM"
+        assert doc["bomFormat"] == "CycloneDX"
 
 
 class TestCompliancePolicy:
@@ -226,11 +274,20 @@ class TestCompliancePolicy:
     def test_compliance_rollup_in_json(self, fixture_dir):
         rep = cbom.inventory(fixture_dir)
         doc = rep.to_dict()
-        comp = doc["compliance"]
+        comp = rep.compliance
         assert comp["flagged"] >= 1
-        assert "compliance-items" in doc
-        item = doc["compliance-items"][0]
-        assert {"path", "algorithm", "category", "reason"} <= set(item)
+        item = rep.compliance_items[0]
+        assert {"path", "algorithm", "category", "reason", "cnsa_status"} <= set(item)
+        compliance_props = [
+            p for p in doc["properties"]
+            if p["name"].startswith("pqaudit:compliance:")
+        ]
+        assert compliance_props
+        item_props = [
+            p for p in doc["properties"]
+            if p["name"] == "pqaudit:compliance-item"
+        ]
+        assert item_props
 
     def test_compliance_summary_finding(self, fixture_dir):
         rep = cbom.inventory(fixture_dir)
@@ -394,5 +451,5 @@ class TestCLIInventory:
         out = tmp_path / "inv.json"
         assert main(["inventory", str(fixture_dir), "--json", str(out)]) == 1
         doc = json.loads(out.read_text())
-        assert doc["bomFormat"] == "CBOM"
+        assert doc["bomFormat"] == "CycloneDX"
         assert capsys.readouterr().out == ""

@@ -31,6 +31,7 @@ CATEGORIES = ("pqc", "acceptable", "flagged", "deprecated", "unknown")
 class Verdict:
     category: str
     reason: str = ""
+    cnsa_status: str = "unknown"
 
 
 # Substrings (on the alnum-normalized name) that mark CNSA 2.0 or
@@ -203,7 +204,7 @@ def _dh_verdict(n: str) -> Verdict:
     )
 
 
-def classify(name: str, key_size: int = 0) -> Verdict:
+def _classify(name: str, key_size: int = 0) -> Verdict:
     """Classify one algorithm or cipher-suite name.
 
     ``key_size`` refines RSA/EC/DH verdicts when the caller knows the
@@ -274,3 +275,91 @@ def classify(name: str, key_size: int = 0) -> Verdict:
             "modern hash/KDF primitive; quantum-adequate",
         )
     return Verdict("unknown", "unrecognized algorithm")
+
+
+def _is_rfc10024_hybrid(n: str) -> bool:
+    return any(
+        s in n
+        for s in (
+            "x25519mlkem768",
+            "secp256r1mlkem768",
+            "secp384r1mlkem1024",
+            "mlkem768x25519",
+            "mlkem1024x25519",
+        )
+    )
+
+
+def _cnsa_status(name: str, key_size: int, verdict: Verdict) -> str:
+    """Return the NSA PP-26-4956 alignment for a classified name.
+
+    This is stricter than the scanner's broad triage category. ``pqc``
+    means post-quantum material is present; it does not imply that the
+    parameter set is CNSA 2.0-approved. Likewise, ``acceptable`` covers
+    transitional or modern cryptography and is not a compliance claim.
+    """
+    n = _norm(name)
+    toks = _tokens(name)
+    category = verdict.category
+    if category == "deprecated":
+        return "deprecated"
+    if category == "unknown":
+        return "unknown"
+
+    if category == "pqc":
+        if _is_rfc10024_hybrid(n):
+            return "rfc10024-hybrid"
+        if n == "mlkem1024":
+            return "cnsa2-approved"
+        if n == "mldsa87":
+            return "cnsa2-approved"
+        if "xmss" in n or re.search(r"(?:^|[^a-z])lms", name.lower()):
+            return "cnsa2-restricted"
+        return "not-cnsa-listed"
+
+    if category == "flagged":
+        return "non-compliant"
+
+    # Acceptable covers CNSA 1.0 stopgaps, modern symmetric primitives,
+    # and protocol versions. Only exact parameter matches are marked as
+    # approved; everything else remains a factual inventory item rather
+    # than a compliance assertion.
+    if "rsa" in n:
+        return "cnsa1-approved" if key_size >= 3072 else "unknown"
+    if any(s in n for s in _DH_ACCEPT_SUBSTRINGS):
+        return "cnsa1-approved"
+    if any(s in n for s in ("secp384r1", "nistp384")) or n == "p384":
+        return "cnsa1-approved"
+    if any(s in n for s in ("secp521r1", "nistp521")) or n == "p521":
+        # PP-26-4956 Table II lists P-384, while its examples exclude
+        # P-521 from the non-compliance examples. Do not call P-521
+        # CNSA-approved; record it as outside the listed suites.
+        return "not-cnsa-listed"
+    if n in _ACCEPTABLE_PROTOCOLS:
+        return "not-applicable"
+
+    if n in {"sha384", "sha512"}:
+        return "cnsa2-approved"
+    if n in {"sha3384", "sha3512"}:
+        return "cnsa2-restricted"
+    if re.fullmatch(r"aes256(?:gcm|ccm|ctr|cbc)?", n):
+        return "cnsa2-approved"
+    if n == "tlsaes256gcmsha384":
+        return "cnsa2-approved"
+    if any(
+        s in n
+        for s in ("ecdhe", "dhe", "rsa", "sha256", "aes128", "aes192")
+    ):
+        return "not-cnsa-listed"
+    if "aes256" in n and not any(
+        s in n for s in ("sha256", "camellia", "aria", "chacha")
+    ):
+        return "cnsa2-approved"
+    return "not-cnsa-listed"
+
+
+def classify(name: str, key_size: int = 0) -> Verdict:
+    """Classify one algorithm and annotate exact CNSA alignment."""
+    verdict = _classify(name, key_size)
+    verdict.cnsa_status = _cnsa_status(name, key_size, verdict)
+    return verdict
