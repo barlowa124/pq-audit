@@ -100,6 +100,7 @@ class TlsReport:
     cert_pem: str = ""
     cert_error: str = ""
     connected_address: str = ""
+    group_results: dict[str, ProbeResult] = field(default_factory=dict)
 
 
 @dataclass
@@ -129,11 +130,22 @@ def _s_client(host: str, port: int, extra: list[str]) -> tuple[str, str, int]:
     cmd += ["-brief", *extra]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=PROBE_TIMEOUT,
+            stdin=subprocess.DEVNULL,
         )
         return proc.stdout, proc.stderr, proc.returncode
-    except subprocess.TimeoutExpired:
-        return "", "timeout", -1
+    except subprocess.TimeoutExpired as exc:
+        out = exc.output or ""
+        err = exc.stderr or ""
+        if isinstance(out, bytes):
+            out = out.decode(errors="replace")
+        if isinstance(err, bytes):
+            err = err.decode(errors="replace")
+        err = (err + "\ntimeout").strip()
+        return out, err, -1
     except OSError as exc:
         return "", str(exc), -1
 
@@ -180,18 +192,38 @@ def _classify_failure(text: str, err: str, handshake_failed: bool) -> str:
 def _parse_brief(out: str, err: str) -> ProbeResult:
     res = ProbeResult(ok=False)
     text = out + "\n" + err
-    m = re.search(r"Protocol(?:\s+version)?\s*:\s*(\S+)", text, re.IGNORECASE)
+    m = re.search(
+        r"^\s*Protocol(?:\s+version)?\s*:\s*(\S+)",
+        text,
+        re.IGNORECASE | re.MULTILINE,
+    )
     if m:
         res.protocol = m.group(1)
-    m = re.search(r"(?:Ciphersuite|Cipher)\s*:\s*(\S+)", text, re.IGNORECASE)
+    m = re.search(
+        r"^\s*(?:Ciphersuite|Cipher)\s*:\s*(\S+)",
+        text,
+        re.IGNORECASE | re.MULTILINE,
+    )
     if m:
         res.cipher = m.group(1)
-    m = re.search(r"Negotiated\s+TLS1\.3\s+group\s*:\s*([^,\n]+)", text, re.IGNORECASE)
+    m = re.search(
+        r"^\s*Negotiated\s+TLS1\.3\s+group\s*:\s*([^,\n]+)",
+        text,
+        re.IGNORECASE | re.MULTILINE,
+    )
     if not m:
-        m = re.search(r"(?:Peer|Server) Temp Key\s*:\s*([^\n]+)", text, re.IGNORECASE)
+        m = re.search(
+            r"^\s*(?:Peer|Server) Temp Key\s*:\s*([^\n]+)",
+            text,
+            re.IGNORECASE | re.MULTILINE,
+        )
     if m:
         res.group = _normalize_group_value(m.group(1).strip())
-    m = re.search(r"Verification(?:\s+error)?\s*:\s*([^\n]+)", text, re.IGNORECASE)
+    m = re.search(
+        r"^\s*Verification(?:\s+error)?\s*:\s*([^\n]+)",
+        text,
+        re.IGNORECASE | re.MULTILINE,
+    )
     if m:
         res.verify = m.group(1).strip()
     low = text.lower()
@@ -210,7 +242,10 @@ def _parse_brief(out: str, err: str) -> ProbeResult:
         or "decrypt error" in low
         or "unsupported protocol" in low
     )
-    if "CONNECTION ESTABLISHED" in text and not failed:
+    established = re.search(
+        r"^CONNECTION ESTABLISHED\s*$", text, re.MULTILINE
+    )
+    if established and not failed:
         res.ok = True
     elif failed:
         res.error = "handshake rejected"
@@ -294,6 +329,7 @@ def probe(host: str, port: int = 443) -> TlsReport:
             host, port, ["-tls1_3", "-groups", group]
         )
         res = _parse_brief(out, err)
+        report.group_results[group] = res
         if res.ok and res.group:
             tokens = {
                 t for t in re.split(r"[^a-z0-9]+", res.group.lower()) if t

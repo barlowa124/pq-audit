@@ -31,6 +31,8 @@ Watchlist files contain one target per line. Blank lines and lines starting with
 
 `scan` reports protocol versions and cipher suites. It records negotiated groups. Certificate posture and hostname coverage are included. Deprecated protocol acceptance is flagged. ML-KEM hybrid group support is reported.
 
+Scan JSON output carries `schema_version` and `observed_at`. Scanner metadata records pq-audit and Python versions. It also records the OpenSSL version and local group support. `target_evidence` records input and connection context. `group_results` keeps per-probe error classes. The `evidence` object separates observed fields from inferred fields. It also lists not-assessed properties. Certificate output includes certificate and public-key fingerprints. Chain output includes parallel fingerprint arrays.
+
 `cert` reports key usage and extended key usage. Name constraints are included. Signature and public-key algorithms are shown. Validity state is checked. Policy category and CNSA alignment are included.
 
 `chain` validates a PEM bundle against trust anchors. The first certificate is the leaf. Later certificates are presented intermediates. Anchors can come from a `--root` file. A `--ca-dir` directory is also accepted. Certifi is used when no anchor is supplied. Validation covers signatures and validity time. Name constraints and hostname matching are checked. Extended key usage is checked for the selected server or client role. An IP SAN leaf validates against an IP literal name. The same applies when no name is supplied and the leaf has an IP SAN but no DNS SAN.

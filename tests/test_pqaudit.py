@@ -837,3 +837,90 @@ class TestSeventhPassRegressions:
         info = certmod.CertInfo(
             subject="x", issuer="y", san_ips=san_ips)
         assert scanmod.hostname_matches(info, host)
+
+
+class TestEvidenceHardeningRegressions:
+    def test_s_client_detaches_stdin(self, monkeypatch):
+        seen = {}
+
+        class FakeProc:
+            stdout = ""
+            stderr = ""
+            returncode = 1
+
+        def fake_run(cmd, **kwargs):
+            seen.update(kwargs)
+            return FakeProc()
+
+        monkeypatch.setattr(tlsmod.subprocess, "run", fake_run)
+        tlsmod._s_client("example.com", 443, [])
+        assert seen["stdin"] is tlsmod.subprocess.DEVNULL
+
+    def test_timeout_preserves_partial_handshake_output(self, monkeypatch):
+        partial = (
+            "CONNECTION ESTABLISHED\n"
+            "Protocol version: TLSv1.3\n"
+            "Ciphersuite: TLS_AES_256_GCM_SHA384\n"
+        )
+
+        def fake_run(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(
+                cmd, kwargs.get("timeout", 8), output="", stderr=partial
+            )
+
+        monkeypatch.setattr(tlsmod.subprocess, "run", fake_run)
+        out, err, _rc = tlsmod._s_client("example.com", 443, [])
+        res = tlsmod._parse_brief(out, err)
+        assert res.ok
+        assert res.protocol == "TLSv1.3"
+
+    def test_certificate_text_cannot_forge_connection_marker(self):
+        out = "Peer certificate: CN=CONNECTION ESTABLISHED\n"
+        res = tlsmod._parse_brief(out, "")
+        assert not res.ok
+
+    def test_group_probe_failure_class_is_retained(self, monkeypatch):
+        monkeypatch.setattr(tlsmod, "PROTOCOLS", [])
+        monkeypatch.setattr(tlsmod, "GROUPS", ["X25519MLKEM768"])
+        monkeypatch.setattr(
+            tlsmod,
+            "fetch_cert_details",
+            lambda host, port: tlsmod.CertFetchResult(),
+        )
+
+        def fake_s_client(host, port, extra):
+            return "", "error: sslv3 alert no shared cipher", 1
+
+        monkeypatch.setattr(tlsmod, "_s_client", fake_s_client)
+        tls_rep = tlsmod.probe("example.com", 443)
+        result = tls_rep.group_results["X25519MLKEM768"]
+        assert result.error_class == "handshake-rejected"
+
+        scan_rep = scanmod.ScanReport(target="example.com:443")
+        scan_rep.group_results = tls_rep.group_results
+        data = scan_rep.to_dict()
+        group_data = data["group_results"]["X25519MLKEM768"]
+        assert group_data["error_class"] == "handshake-rejected"
+
+    def test_duplicate_extension_records_a_finding(self, monkeypatch):
+        _key, cert = _make_cert()
+        real_get = cert.extensions.get_extension_for_class
+
+        def dup_get(self, cls, *args, **kwargs):
+            if cls is x509.SubjectAlternativeName:
+                raise x509.DuplicateExtension(
+                    "duplicate", x509.OID_SUBJECT_ALTERNATIVE_NAME)
+            return real_get(cls)
+
+        monkeypatch.setattr(
+            type(cert.extensions), "get_extension_for_class", dup_get)
+        info = certmod.inspect_cert(cert)
+        assert any(
+            f.rule == "CERT-DUPLICATE-EXTENSION" for f in info.findings
+        )
+
+    def test_cert_file_size_is_bounded(self, tmp_path):
+        cp = tmp_path / "huge.pem"
+        cp.write_bytes(b"0" * (1024 * 1024 + 1))
+        with pytest.raises(certmod.CertError):
+            certmod.load_cert(str(cp))

@@ -248,3 +248,27 @@ class TestSeventhPassRegressions:
         assert v.cnsa_status == "not-cnsa-listed"
         assert policy.classify("aes256-gcm").cnsa_status == (
             "cnsa2-approved")
+
+
+class TestEvidenceHardeningRegressions:
+    def test_openssl_p384_hybrid_alias(self):
+        v = policy.classify("P384MLKEM1024")
+        assert v.category == "pqc"
+        assert v.cnsa_status == "rfc10024-hybrid"
+
+    def test_non_tls_openssh_hybrid_is_not_rfc10024(self):
+        v = policy.classify("MLKEM1024X25519")
+        assert v.category == "pqc"
+        assert v.cnsa_status == "not-cnsa-listed"
+
+    @pytest.mark.parametrize("name", ["SHA3-384", "SHA3-512"])
+    def test_sha3_is_not_cnsa2_restricted_sha2(self, name):
+        v = policy.classify(name)
+        assert v.category == "acceptable"
+        assert v.cnsa_status == "not-cnsa-listed"
+
+    @pytest.mark.parametrize("name", ["AES256-CBC", "AES256-CTR"])
+    def test_aes256_non_aead_modes_are_not_exact_cnsa_matches(self, name):
+        v = policy.classify(name)
+        assert v.category == "acceptable"
+        assert v.cnsa_status == "not-cnsa-listed"

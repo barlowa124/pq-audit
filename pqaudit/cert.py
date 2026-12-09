@@ -24,6 +24,7 @@ WEAK_SIG_HASHES = {hashes.SHA1}
 MIN_RSA_BITS = 2048
 MIN_EC_BITS = 224
 EXPIRY_WARN_DAYS = 30
+MAX_CERT_BYTES = 1024 * 1024
 
 # NIST CSOR arcs for FIPS 203/204/205 algorithms. Dotted-decimal OID to
 # display name; covers pure, pre-hash, and ML-KEM registrations.
@@ -103,7 +104,10 @@ class CertInfo:
 
 def load_cert(path: str) -> CertInfo:
     p = Path(path)
-    data = p.read_bytes()
+    with p.open("rb") as fh:
+        data = fh.read(MAX_CERT_BYTES + 1)
+    if len(data) > MAX_CERT_BYTES:
+        raise CertError(f"certificate file exceeds {MAX_CERT_BYTES} byte cap")
     try:
         cert = x509.load_pem_x509_certificate(data)
     except ValueError:
@@ -137,9 +141,16 @@ def _extension_value(cert, extclass, info: CertInfo):
     """Read an extension value without letting malformed DER abort inspection."""
     try:
         return cert.extensions.get_extension_for_class(extclass).value
-    except (x509.ExtensionNotFound, x509.DuplicateExtension):
-        # Duplicate extensions occur in malformed real-world certs;
-        # treat the value as unavailable instead of crashing.
+    except x509.ExtensionNotFound:
+        return None
+    except x509.DuplicateExtension:
+        info.findings.append(
+            Finding(
+                "CERT-DUPLICATE-EXTENSION",
+                "medium",
+                f"duplicate {extclass.__name__} extension",
+            )
+        )
         return None
     except (ValueError, UnsupportedAlgorithm):
         info.findings.append(

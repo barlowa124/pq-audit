@@ -55,6 +55,18 @@ def resolve_addresses(host: str, port: int) -> list[str]:
     return addresses
 
 
+def _probe_result_dict(result) -> dict:
+    return {
+        "ok": result.ok,
+        "protocol": result.protocol,
+        "cipher": result.cipher,
+        "group": result.group,
+        "verify": result.verify,
+        "error": result.error,
+        "error_class": getattr(result, "error_class", ""),
+    }
+
+
 @dataclass
 class ScanReport:
     target: str
@@ -62,6 +74,7 @@ class ScanReport:
     cert: dict | None = None
     protocols: dict | None = None
     groups: dict | None = None
+    group_results: dict | None = None
     cert_pem: str = ""
     errors: list[str] = field(default_factory=list)
     host: str = ""
@@ -112,12 +125,14 @@ class ScanReport:
             "findings": self.findings,
             "cert": self.cert,
             "protocols": {
-                k: {"ok": v.ok, "protocol": v.protocol, "cipher": v.cipher,
-                    "group": v.group, "verify": v.verify, "error": v.error,
-                    "error_class": getattr(v, "error_class", "")}
+                k: _probe_result_dict(v)
                 for k, v in (self.protocols or {}).items()
             },
             "groups": self.groups,
+            "group_results": {
+                k: _probe_result_dict(v)
+                for k, v in (self.group_results or {}).items()
+            },
             "errors": self.errors,
         }
 
@@ -310,6 +325,7 @@ def scan_target(
     tls = tlsmod.probe(host, port)
     rep.connected_address = tls.connected_address
     rep.groups = tls.groups
+    rep.group_results = tls.group_results
     rep.protocols = {k: v for k, v in tls.protocols.items()}
     rep.cert_pem = tls.cert_pem
     if tls.cert_error:

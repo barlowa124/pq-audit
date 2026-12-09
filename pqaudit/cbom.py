@@ -630,7 +630,10 @@ def _openssh_key_asset(path: Path, data: bytes,
     except Exception:
         return None
     try:
-        off = len(b"openssh-key-v1\x00")
+        magic = b"openssh-key-v1\x00"
+        if not blob.startswith(magic):
+            raise ValueError("bad magic")
+        off = len(magic)
         cipher, off = _read_str(blob, off)
         _kdf, off = _read_str(blob, off)
         _kdfopts, off = _read_str(blob, off)
@@ -808,8 +811,11 @@ def _config_tokens(value: str) -> list[str]:
 
 def _directive_tokens(rx, text: str) -> list[str]:
     tokens = []
-    for match in rx.finditer(text):
-        tokens.extend(_config_tokens(_directive_value(match)))
+    for line in text.splitlines():
+        if line.lstrip().startswith(("#", ";", "//")):
+            continue
+        for match in rx.finditer(line):
+            tokens.extend(_config_tokens(_directive_value(match)))
     return tokens
 
 
@@ -832,17 +838,27 @@ def _config_asset(path: Path, items: list,
         or t.lstrip("+-").lower() in {"all", "none"}
     }
     proto_list = sorted(protos)
+    enabled_protos: list[str] = []
+    disabled_protos: list[str] = []
+    for proto in proto_list:
+        if proto.lstrip("+-").lower() in {"all", "none"}:
+            continue
+        if proto.startswith("-"):
+            disabled_protos.append(_canon_proto(proto[1:]))
+            continue
+        enabled = proto[1:] if proto.startswith("+") else proto
+        enabled_protos.append(enabled)
     if proto_list:
         props["protocols"] = ",".join(proto_list)
-        for p in proto_list:
-            # Apache SSLProtocol modifiers: "all"/"none" (optionally
-            # signed) are set selectors, not protocol versions.
-            if p.lstrip("+-").lower() in {"all", "none"}:
-                continue
-            judged.append((p, 0, policy.classify(p)))
-    deprecated = sorted(
-        {_canon_proto(m.group(1)) for m in _DEPRECATED_PROTO_RE.finditer(text)}
-    )
+    if disabled_protos:
+        props["disabled-protocols"] = ",".join(sorted(set(disabled_protos)))
+    for proto in sorted(set(enabled_protos)):
+        judged.append((proto, 0, policy.classify(proto)))
+    deprecated = sorted({
+        _canon_proto(proto)
+        for proto in enabled_protos
+        if policy.classify(proto).category == "deprecated"
+    })
     if deprecated:
         props["deprecated-protocols"] = ",".join(deprecated)
         findings.append(_finding(

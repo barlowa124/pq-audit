@@ -337,8 +337,7 @@ def _is_rfc10024_hybrid(n: str) -> bool:
             "secp256r1mlkem768",
             "p256mlkem768",
             "secp384r1mlkem1024",
-            "mlkem768x25519",
-            "mlkem1024x25519",
+            "p384mlkem1024",
         )
     )
 
@@ -399,9 +398,7 @@ def _cnsa_status(name: str, key_size: int, verdict: Verdict) -> str:
 
     if n in {"sha384", "sha512"}:
         return "cnsa2-approved"
-    if n in {"sha3384", "sha3512"}:
-        return "cnsa2-restricted"
-    if re.fullmatch(r"aes256(?:gcm|ccm|ctr|cbc)?", n):
+    if re.fullmatch(r"aes256(?:gcm|ccm)?", n):
         return "cnsa2-approved"
     if n == "tlsaes256gcmsha384":
         return "cnsa2-approved"

@@ -68,7 +68,7 @@ A failed handshake is not proof that a server lacks support. The cause can be DN
 | 8 | Independent validation suite | Tests implementation correctness outside the scanner data path |
 | 9 | Formal methodology document | Defines sampling. Repetition. Evidence handling. Decision ownership |
 
-Items 1 through 3 belong in the scan report format. Items 4 through 9 require additional program systems or future commands.
+Items 1 through 3 are in the scan report format. Items 4 through 9 require additional program systems or future commands.
 
 ## Comparison rules
 
