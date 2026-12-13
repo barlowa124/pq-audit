@@ -16,6 +16,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509 import verification
 
+from . import cert as certmod
+
 CERT_SUFFIXES = {".pem", ".crt", ".cer", ".der"}
 
 
@@ -30,6 +32,10 @@ class ChainResult:
     chain: list[str] = field(default_factory=list)
     depth: int = 0
     error: str = ""
+    leaf_fingerprint_sha256: str = ""
+    leaf_public_key_sha256: str = ""
+    chain_fingerprints_sha256: list[str] = field(default_factory=list)
+    chain_public_key_sha256: list[str] = field(default_factory=list)
 
 
 def load_pem_certs(data: bytes, salvage: bool = False) -> list[x509.Certificate]:
@@ -124,6 +130,12 @@ def collect_roots(
     return uniq
 
 
+def _verification_ip(value) -> verification.IPAddress:
+    ip = ipaddress.ip_address(value)
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return verification.IPAddress(mapped if mapped is not None else ip)
+
+
 def _subject_for(
     cert: x509.Certificate, name: str | None
 ) -> verification.Subject:
@@ -133,7 +145,7 @@ def _subject_for(
         if candidate.startswith("[") and candidate.endswith("]"):
             candidate = candidate[1:-1]
         try:
-            return verification.IPAddress(ipaddress.ip_address(candidate))
+            return _verification_ip(candidate)
         except ValueError:
             pass
         try:
@@ -149,7 +161,7 @@ def _subject_for(
             return verification.DNSName(dns[0])
         ips = san.get_values_for_type(x509.IPAddress)
         if ips:
-            return verification.IPAddress(ips[0])
+            return _verification_ip(ips[0])
     except (x509.ExtensionNotFound, x509.DuplicateExtension, ValueError):
         # A malformed SAN must not abort subject derivation; fall
         # through to the CN instead of leaking a raw parse error.
@@ -179,7 +191,7 @@ def verify_chain(
 ) -> ChainResult:
     """Validate leaf against roots. Returns ChainResult, never raises
     on path-validation failure (VerificationError becomes error text)."""
-    subject = _subject_for(leaf, name)
+    subject = None if for_client else _subject_for(leaf, name)
     builder = verification.PolicyBuilder().store(verification.Store(roots))
     if at_time is not None:
         builder = builder.time(at_time)
@@ -189,16 +201,27 @@ def verify_chain(
         else builder.build_server_verifier(subject)
     )
     try:
-        chain = verifier.verify(leaf, intermediates)
+        verified = verifier.verify(leaf, intermediates)
+        chain = getattr(verified, "chain", verified)
     except verification.VerificationError as exc:
         return ChainResult(
             ok=False,
             subject=leaf.subject.rfc4514_string(),
             error=str(exc),
+            leaf_fingerprint_sha256=certmod.certificate_fingerprint_sha256(leaf),
+            leaf_public_key_sha256=certmod.public_key_fingerprint_sha256(leaf),
         )
     return ChainResult(
         ok=True,
         subject=leaf.subject.rfc4514_string(),
         chain=[c.subject.rfc4514_string() for c in chain],
         depth=len(chain),
+        leaf_fingerprint_sha256=certmod.certificate_fingerprint_sha256(leaf),
+        leaf_public_key_sha256=certmod.public_key_fingerprint_sha256(leaf),
+        chain_fingerprints_sha256=[
+            certmod.certificate_fingerprint_sha256(c) for c in chain
+        ],
+        chain_public_key_sha256=[
+            certmod.public_key_fingerprint_sha256(c) for c in chain
+        ],
     )

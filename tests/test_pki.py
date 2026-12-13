@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 
 import pytest
 from cryptography import x509
@@ -118,6 +119,12 @@ class TestChainVerify:
         assert res.ok and res.depth == 3
         assert res.chain[0].startswith("CN=leaf")
         assert res.chain[-1].startswith("CN=root")
+        assert res.leaf_fingerprint_sha256 == hashlib.sha256(
+            leaf.public_bytes(serialization.Encoding.DER)
+        ).hexdigest()
+        assert len(res.chain_fingerprints_sha256) == len(res.chain)
+        assert len(res.chain_public_key_sha256) == len(res.chain)
+        assert all(res.chain_public_key_sha256)
 
     def test_untrusted_root(self):
         _, _, inter, _, leaf = self._fixture()
@@ -466,3 +473,90 @@ class TestSeventhPassRegressions:
             unreadable.chmod(0o600)
         assert len(roots) == 1
         assert roots[0].subject == root.subject
+
+
+class TestEvidenceHardeningRegressions:
+    def test_client_leaf_without_name_material_needs_no_subject(self):
+        rk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        lk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        root = _make_ca("root", rk, _name("root"), rk)
+        now = dt.datetime.now(dt.timezone.utc)
+        leaf_name = x509.Name([
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "client"),
+        ])
+        leaf = (
+            x509.CertificateBuilder()
+            .subject_name(leaf_name)
+            .issuer_name(root.subject)
+            .public_key(lk.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=30))
+            .add_extension(
+                x509.BasicConstraints(ca=False, path_length=None),
+                critical=True,
+            )
+            .add_extension(_key_usage(False), critical=True)
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]),
+                critical=False,
+            )
+            .add_extension(
+                x509.SubjectAlternativeName([
+                    x509.UniformResourceIdentifier("urn:example:client")
+                ]),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    rk.public_key()
+                ),
+                critical=False,
+            )
+            .sign(rk, hashes.SHA256())
+        )
+        res = pki.verify_chain(leaf, [], [root], for_client=True)
+        assert res.ok, res.error
+
+    def test_ipv4_mapped_ipv6_name_matches_ipv4_san(self):
+        import ipaddress
+
+        rk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        lk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        root = _make_ca("root", rk, _name("root"), rk)
+        now = dt.datetime.now(dt.timezone.utc)
+        leaf = (
+            x509.CertificateBuilder()
+            .subject_name(_name("leaf"))
+            .issuer_name(root.subject)
+            .public_key(lk.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=30))
+            .add_extension(
+                x509.BasicConstraints(ca=False, path_length=None),
+                critical=True,
+            )
+            .add_extension(_key_usage(False), critical=True)
+            .add_extension(
+                x509.SubjectAlternativeName([
+                    x509.IPAddress(ipaddress.ip_address("10.0.0.5"))
+                ]),
+                critical=False,
+            )
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    rk.public_key()
+                ),
+                critical=False,
+            )
+            .sign(rk, hashes.SHA256())
+        )
+        res = pki.verify_chain(
+            leaf, [], [root], name="::ffff:10.0.0.5"
+        )
+        assert res.ok, res.error

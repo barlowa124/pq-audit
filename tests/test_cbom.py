@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 
@@ -100,6 +101,7 @@ class TestInventory:
         assert cert.properties["key-size"] == "2048"
         assert cert.properties["pq-status"] == "classical (HNDL-exposed)"
         assert cert.properties["fingerprint-sha256"]
+        assert cert.properties["public-key-fingerprint-sha256"]
 
     def test_config_findings(self, fixture_dir):
         rep = cbom.inventory(fixture_dir)
@@ -746,3 +748,72 @@ def test_symlinked_directory_is_recorded_not_followed(tmp_path):
     assert rep.assets == []
     assert any(
         "symlinked directory not followed" in e for e in rep.errors)
+
+
+class TestEvidenceHardeningRegressions:
+    def test_commented_protocol_directive_is_ignored(self, tmp_path):
+        (tmp_path / "nginx.conf").write_text(
+            "# ssl_protocols TLSv1.0;\n"
+            "ssl_protocols TLSv1.2;\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets if a.kind == "config")
+        assert "deprecated-protocols" not in asset.properties
+        assert not any(
+            f["rule"] == "CBOM-DEPRECATED-PROTOCOL"
+            for f in asset.findings
+        )
+        algos = {i["algorithm"] for i in rep.compliance_items}
+        assert "TLSv1.0" not in algos
+
+    def test_apache_negative_protocols_are_not_enabled(self, tmp_path):
+        (tmp_path / "site.conf").write_text(
+            "SSLProtocol all -TLSv1.0 -TLSv1.1\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets if a.kind == "config")
+        assert not any(
+            f["rule"] == "CBOM-DEPRECATED-PROTOCOL"
+            for f in asset.findings
+        )
+        algos = {i["algorithm"] for i in rep.compliance_items}
+        assert "TLSv1.0" not in algos
+        assert "-TLSv1.0" not in algos
+        assert "TLSv1.0" in asset.properties["disabled-protocols"]
+
+    def test_apache_positive_deprecated_protocol_still_flagged(self, tmp_path):
+        (tmp_path / "site.conf").write_text(
+            "SSLProtocol all +TLSv1.0 -TLSv1.1\n"
+        )
+        rep = cbom.inventory(tmp_path)
+        asset = next(a for a in rep.assets if a.kind == "config")
+        assert asset.properties["deprecated-protocols"] == "TLSv1.0"
+        assert any(
+            f["rule"] == "CBOM-DEPRECATED-PROTOCOL"
+            for f in asset.findings
+        )
+        algos = {i["algorithm"] for i in rep.compliance_items}
+        assert "TLSv1.0" in algos
+        assert "-TLSv1.1" not in algos
+
+    def test_openssh_key_blob_requires_magic(self, tmp_path):
+        import base64
+
+        def ssh_string(value):
+            return len(value).to_bytes(4, "big") + value
+
+        public = ssh_string(b"ssh-ed25519") + ssh_string(b"0" * 32)
+        blob = (
+            b"X" * len(b"openssh-key-v1\x00")
+            + ssh_string(b"none")
+            + ssh_string(b"none")
+            + ssh_string(b"")
+            + (1).to_bytes(4, "big")
+            + ssh_string(public)
+        )
+        armored = (
+            b"-----BEGIN OPENSSH PRIVATE KEY-----\n"
+            + base64.b64encode(blob)
+            + b"\n-----END OPENSSH PRIVATE KEY-----\n"
+        )
+        assert cbom._key_asset(tmp_path / "id_bad", armored, []) is None

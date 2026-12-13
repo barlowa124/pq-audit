@@ -7,6 +7,7 @@ import json
 import sys
 
 from . import cbom
+from . import compare
 from . import pki
 from . import policy
 from .cert import CertError, inspect_cert, load_cert
@@ -40,6 +41,28 @@ def _print_report(rep) -> None:
         print(f"  [{f['severity']:6}] {f['rule']:24} {f['message']}")
     for e in rep.errors:
         print(f"  [error ] {e}", file=sys.stderr)
+
+
+def _print_compare(result) -> None:
+    print(f"target: {result['target']}")
+    summary = result["summary"]
+    print(
+        f"summary: regressions={summary['regressions']} "
+        f"remediations={summary['remediations']} "
+        f"changes={summary['changes']} "
+        f"context={summary['context_differences']}"
+    )
+    for item in result["changes"]:
+        before = json.dumps(item["before"], sort_keys=True)
+        after = json.dumps(item["after"], sort_keys=True)
+        print(
+            f"  [{item['direction']:11}] {item['field']}: "
+            f"{before} -> {after}  {item['message']}"
+        )
+    for item in result["context_differences"]:
+        before = json.dumps(item["before"], sort_keys=True)
+        after = json.dumps(item["after"], sort_keys=True)
+        print(f"  [context    ] {item['field']}: {before} -> {after}")
 
 
 def _write_json_file(path: str, payload, lines: bool = False) -> bool:
@@ -138,6 +161,11 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("path")
     sp.add_argument("--json", metavar="FILE")
 
+    sp = sub.add_parser("compare", help="compare two scan JSON snapshots")
+    sp.add_argument("before", help="earlier scan JSON report")
+    sp.add_argument("after", help="later scan JSON report")
+    sp.add_argument("--json", metavar="FILE")
+
     sp = sub.add_parser(
         "inventory", help="CBOM-style crypto inventory of a directory"
     )
@@ -183,6 +211,21 @@ def main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
 
+    if args.cmd == "compare":
+        try:
+            before = compare.load_scan_report(args.before)
+            after = compare.load_scan_report(args.after)
+            result = compare.compare_snapshots(before, after)
+        except compare.CompareError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            if not _write_json_file(args.json, result):
+                return 2
+        else:
+            _print_compare(result)
+        return 1 if result["summary"]["regressions"] else 0
+
     if args.cmd == "cert":
         try:
             info = load_cert(args.path)
@@ -193,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "subject": info.subject,
             "issuer": info.issuer,
+            "fingerprint_sha256": info.fingerprint_sha256,
+            "public_key_sha256": info.public_key_sha256,
             "san_dns": info.san_dns,
             "san_ips": info.san_ips,
             "days_left": info.days_left,
@@ -286,6 +331,10 @@ def main(argv: list[str] | None = None) -> int:
             "ok": res.ok,
             "depth": res.depth,
             "chain": res.chain,
+            "leaf_fingerprint_sha256": res.leaf_fingerprint_sha256,
+            "leaf_public_key_sha256": res.leaf_public_key_sha256,
+            "chain_fingerprints_sha256": res.chain_fingerprints_sha256,
+            "chain_public_key_sha256": res.chain_public_key_sha256,
             "error": res.error,
         }
         if args.json:
@@ -316,9 +365,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     reports = []
-    for host, inline_port in parsed:
+    for raw_target, (host, inline_port) in zip(raw_targets, parsed):
         port = args.port or inline_port or 443
-        reports.append(scan_target(host, port, do_probe=not args.no_probe))
+        reports.append(
+            scan_target(
+                host,
+                port,
+                do_probe=not args.no_probe,
+                input_target=raw_target,
+            )
+        )
     if args.json:
         if args.watchlist:
             if not _write_json_file(
