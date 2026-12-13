@@ -924,3 +924,277 @@ class TestEvidenceHardeningRegressions:
         cp.write_bytes(b"0" * (1024 * 1024 + 1))
         with pytest.raises(certmod.CertError):
             certmod.load_cert(str(cp))
+
+
+def _scan_snapshot():
+    return {
+        "schema_version": 1,
+        "target": "example.com:443",
+        "observed_at": "2026-12-09T00:00:00Z",
+        "target_evidence": {
+            "input": "example.com",
+            "host": "example.com",
+            "port": 443,
+            "resolved_addresses": ["192.0.2.1"],
+            "connected_address": "192.0.2.1",
+        },
+        "scanner": {
+            "pqaudit_version": "0.2.1",
+            "python_version": "3.13.0",
+            "openssl_version": "OpenSSL 3.6.5",
+            "openssl_supported_groups": ["X25519MLKEM768", "X25519"],
+        },
+        "findings": [],
+        "cert": {
+            "fingerprint_sha256": "a" * 64,
+            "public_key_sha256": "b" * 64,
+            "compliance": "flagged",
+            "cnsa_status": "not-cnsa-listed",
+        },
+        "protocols": {
+            "TLS1.3": {
+                "ok": True,
+                "protocol": "TLSv1.3",
+                "cipher": "TLS_AES_256_GCM_SHA384",
+                "group": "X25519MLKEM768",
+                "verify": "OK",
+                "error": "",
+                "error_class": "",
+            },
+            "TLS1.0": {
+                "ok": False,
+                "protocol": "",
+                "cipher": "",
+                "group": "",
+                "verify": "",
+                "error": "handshake failure",
+                "error_class": "handshake-rejected",
+            },
+        },
+        "groups": {"X25519MLKEM768": True, "X25519": True},
+        "group_results": {
+            "X25519MLKEM768": {
+                "ok": True,
+                "protocol": "TLSv1.3",
+                "cipher": "TLS_AES_256_GCM_SHA384",
+                "group": "X25519MLKEM768",
+                "verify": "OK",
+                "error": "",
+                "error_class": "",
+            },
+            "X25519": {
+                "ok": True,
+                "protocol": "TLSv1.3",
+                "cipher": "TLS_AES_256_GCM_SHA384",
+                "group": "X25519",
+                "verify": "OK",
+                "error": "",
+                "error_class": "",
+            },
+        },
+        "errors": [],
+    }
+
+
+class TestSnapshotCompare:
+    def test_compare_detects_regressions_and_context(self):
+        from pqaudit.compare import compare_snapshots
+
+        before = _scan_snapshot()
+        after = _scan_snapshot()
+        after["groups"]["X25519MLKEM768"] = False
+        after["group_results"]["X25519MLKEM768"]["ok"] = False
+        after["group_results"]["X25519MLKEM768"]["error_class"] = (
+            "handshake-rejected"
+        )
+        after["protocols"]["TLS1.0"]["ok"] = True
+        after["scanner"]["openssl_version"] = "OpenSSL other"
+        after["target_evidence"]["resolved_addresses"] = ["192.0.2.2"]
+
+        result = compare_snapshots(before, after)
+        changes = {c["field"]: c for c in result["changes"]}
+        assert result["schema_version"] == 1
+        assert changes["groups.X25519MLKEM768"]["direction"] == "regression"
+        assert changes["groups.X25519MLKEM768"]["severity"] == "high"
+        assert changes["protocols.TLS1.0.ok"]["direction"] == "regression"
+        assert result["summary"]["regressions"] == 2
+        context_fields = {c["field"] for c in result["context_differences"]}
+        assert "scanner.openssl_version" in context_fields
+        assert "target_evidence.resolved_addresses" in context_fields
+
+    def test_compare_detects_remediation_without_regression(self):
+        from pqaudit.compare import compare_snapshots
+
+        before = _scan_snapshot()
+        after = _scan_snapshot()
+        before["groups"]["X25519MLKEM768"] = False
+        before["group_results"]["X25519MLKEM768"]["ok"] = False
+        before["group_results"]["X25519MLKEM768"]["error_class"] = (
+            "handshake-rejected"
+        )
+        before["protocols"]["TLS1.0"]["ok"] = True
+
+        result = compare_snapshots(before, after)
+        changes = {c["field"]: c for c in result["changes"]}
+        assert changes["groups.X25519MLKEM768"]["direction"] == "remediation"
+        assert changes["protocols.TLS1.0.ok"]["direction"] == "remediation"
+        assert result["summary"]["regressions"] == 0
+        assert result["summary"]["remediations"] == 2
+
+    def test_inconclusive_group_loss_is_not_a_regression(self):
+        from pqaudit.compare import compare_snapshots
+
+        before = _scan_snapshot()
+        after = _scan_snapshot()
+        after["groups"]["X25519MLKEM768"] = False
+        after["group_results"]["X25519MLKEM768"]["ok"] = False
+        after["group_results"]["X25519MLKEM768"]["error_class"] = "timeout"
+
+        result = compare_snapshots(before, after)
+        changes = {c["field"]: c for c in result["changes"]}
+        assert changes["groups.X25519MLKEM768"]["direction"] == "changed"
+        assert result["summary"]["regressions"] == 0
+
+    def test_inconclusive_group_gain_is_not_a_remediation(self):
+        from pqaudit.compare import compare_snapshots
+
+        before = _scan_snapshot()
+        after = _scan_snapshot()
+        before["groups"]["X25519MLKEM768"] = False
+        before["group_results"]["X25519MLKEM768"]["ok"] = False
+        before["group_results"]["X25519MLKEM768"]["error_class"] = (
+            "dns-resolution"
+        )
+
+        result = compare_snapshots(before, after)
+        changes = {c["field"]: c for c in result["changes"]}
+        assert changes["groups.X25519MLKEM768"]["direction"] == "changed"
+        assert result["summary"]["remediations"] == 0
+
+    def test_inconclusive_tls13_loss_is_not_a_regression(self):
+        from pqaudit.compare import compare_snapshots
+
+        before = _scan_snapshot()
+        after = _scan_snapshot()
+        after["protocols"]["TLS1.3"]["ok"] = False
+        after["protocols"]["TLS1.3"]["error_class"] = "timeout"
+
+        result = compare_snapshots(before, after)
+        changes = {c["field"]: c for c in result["changes"]}
+        assert changes["protocols.TLS1.3.ok"]["direction"] == "changed"
+        assert result["summary"]["regressions"] == 0
+
+    def test_compare_cli_writes_json_and_returns_one_on_regression(self, tmp_path):
+        before = _scan_snapshot()
+        after = _scan_snapshot()
+        after["groups"]["X25519MLKEM768"] = False
+        after["group_results"]["X25519MLKEM768"]["ok"] = False
+        after["group_results"]["X25519MLKEM768"]["error_class"] = (
+            "handshake-rejected"
+        )
+        before_path = tmp_path / "before.json"
+        after_path = tmp_path / "after.json"
+        out = tmp_path / "compare.json"
+        before_path.write_text(json.dumps(before))
+        after_path.write_text(json.dumps(after))
+
+        rc = main([
+            "compare", str(before_path), str(after_path),
+            "--json", str(out),
+        ])
+        assert rc == 1
+        payload = json.loads(out.read_text())
+        assert payload["summary"]["regressions"] == 1
+
+    def test_compare_cli_returns_zero_without_regression(self, tmp_path):
+        before_path = tmp_path / "before.json"
+        after_path = tmp_path / "after.json"
+        before_path.write_text(json.dumps(_scan_snapshot()))
+        after_path.write_text(json.dumps(_scan_snapshot()))
+
+        assert main(["compare", str(before_path), str(after_path)]) == 0
+
+    def test_compare_rejects_mismatched_targets(self, tmp_path):
+        before = _scan_snapshot()
+        after = _scan_snapshot()
+        after["target"] = "other.example:443"
+        before_path = tmp_path / "before.json"
+        after_path = tmp_path / "after.json"
+        before_path.write_text(json.dumps(before))
+        after_path.write_text(json.dumps(after))
+
+        assert main(["compare", str(before_path), str(after_path)]) == 2
+
+    def test_compare_rejects_boolean_schema_version(self, tmp_path):
+        before = _scan_snapshot()
+        before["schema_version"] = True
+        before_path = tmp_path / "before.json"
+        after_path = tmp_path / "after.json"
+        before_path.write_text(json.dumps(before))
+        after_path.write_text(json.dumps(_scan_snapshot()))
+
+        assert main(["compare", str(before_path), str(after_path)]) == 2
+
+    def test_compare_rejects_oversized_report(self, tmp_path):
+        before_path = tmp_path / "before.json"
+        after_path = tmp_path / "after.json"
+        before_path.write_text(
+            json.dumps(_scan_snapshot()) + " " * (1024 * 1024)
+        )
+        after_path.write_text(json.dumps(_scan_snapshot()))
+
+        assert main(["compare", str(before_path), str(after_path)]) == 2
+
+    def test_compare_rejects_non_utf8_report(self, tmp_path):
+        before_path = tmp_path / "before.json"
+        after_path = tmp_path / "after.json"
+        before_path.write_bytes(b"\xff\xfe\x00")
+        after_path.write_text(json.dumps(_scan_snapshot()))
+
+        assert main(["compare", str(before_path), str(after_path)]) == 2
+
+    def test_mixed_scalar_context_lists_do_not_crash(self):
+        from pqaudit.compare import compare_snapshots
+
+        before = _scan_snapshot()
+        after = _scan_snapshot()
+        before["target_evidence"]["resolved_addresses"] = ["192.0.2.1", 2]
+        after["target_evidence"]["resolved_addresses"] = ["192.0.2.1", 2]
+
+        result = compare_snapshots(before, after)
+        assert result["summary"]["context_differences"] == 0
+
+    @pytest.mark.parametrize("old,new,direction", [
+        ("flagged", "pqc", "remediation"),
+        ("pqc", "flagged", "regression"),
+    ])
+    def test_certificate_compliance_transition_direction(self, old, new, direction):
+        from pqaudit.compare import compare_snapshots
+
+        before = _scan_snapshot()
+        after = _scan_snapshot()
+        before["cert"]["compliance"] = old
+        after["cert"]["compliance"] = new
+
+        result = compare_snapshots(before, after)
+        changes = {c["field"]: c for c in result["changes"]}
+        assert changes["cert.compliance"]["direction"] == direction
+
+    @pytest.mark.parametrize("path,value", [
+        (("protocols", "TLS1.3"), True),
+        (("cert",), []),
+        (("findings",), {}),
+        (("groups", "X25519MLKEM768"), "yes"),
+    ])
+    def test_compare_rejects_malformed_report_sections(self, tmp_path, path, value):
+        before = _scan_snapshot()
+        target = before
+        for part in path[:-1]:
+            target = target[part]
+        target[path[-1]] = value
+        before_path = tmp_path / "before.json"
+        after_path = tmp_path / "after.json"
+        before_path.write_text(json.dumps(before))
+        after_path.write_text(json.dumps(_scan_snapshot()))
+
+        assert main(["compare", str(before_path), str(after_path)]) == 2

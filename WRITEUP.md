@@ -27,11 +27,13 @@ Key establishment and certificate authentication are separate migration tracks. 
 
 ## External context
 
-NSA published PP-26-4956 in December 2026. The advisory calls for immediate inventory and migration planning. Inventory examples include DSA and EdDSA. They also include ECDH or ECDSA curves outside P-384 and P-521. Deprecated DH groups and pairing-based cryptography are included. The appendix tables list P-384 for CNSA 1.0 elliptic-curve use. Pq-audit treats P-521 conservatively as `not-cnsa-listed` because the exact CNSA 1.0 table lists P-384.
+NSA released PP-26-4956 with its December 2, 2026 announcement. The advisory calls for immediate inventory and migration planning. Its first action is to inventory where cryptography is used. Operators record algorithms used for key establishment. Signature and certificate algorithms are included. Inventory examples include DSA and EdDSA. They also include ECDH or ECDSA curves outside P-384 and P-521. Deprecated DH groups and pairing-based cryptography are included. The appendix tables list P-384 for CNSA 1.0 elliptic-curve use. Pq-audit treats P-521 conservatively as `not-cnsa-listed` because the exact CNSA 1.0 table lists P-384.
 
-Chrome has announced a narrower CA trust change. Beginning March 15, 2027 UTC, Chrome intends to reject chains where any CA certificate uses ECDSA P-256. The announced change does not make every P-256 leaf certificate invalid. Subscriber certificates are outside that specific restriction at the time of writing.
+The government announcement followed responsible disclosure from OpenAI and Anthropic. Their December 5 joint statement says researchers found the weaknesses while testing unreleased models. It describes weaknesses in the underlying mathematics of some cryptography currently in use. It also says the findings do not affect NIST post-quantum standards and are not an immediate threat to the public. The exact methods remain unpublished. Those discoveries are separate from Anthropic's public lattice-cryptography papers.
 
-Recent public claims about lattice weakness do not amount to practical attacks on deployed ML-KEM or ML-DSA parameters. The Anthropic formal-math work describes theoretical quasi-polynomial quantum algorithms under assumptions far from current machines. NIST has publicly stated that it assessed the work and remains confident in its post-quantum standards. NIST has also said that a revised deprecation timeline for quantum-vulnerable cryptography is coming. No revised date is assumed here.
+Chrome has announced a narrower CA trust change. Beginning March 15, 2027 UTC, Chrome intends to reject chains to Chrome Root Store roots where any CA certificate uses ECDSA P-256. The announced change does not make every P-256 leaf certificate invalid. Subscriber certificates are outside that specific restriction at the time of writing. Locally trusted private PKIs are also outside the announced change.
+
+Recent public claims about lattice weakness do not amount to practical attacks on deployed ML-KEM or ML-DSA parameters. The Anthropic formal-math work describes theoretical quasi-polynomial quantum algorithms under assumptions far from current machines. That work is distinct from the undisclosed discoveries behind the government announcement. NIST has publicly stated that it assessed the lattice work and remains confident in its post-quantum standards. NIST has also said that a revised deprecation timeline for quantum-vulnerable cryptography is coming. No revised date is assumed here.
 
 Cloudflare has moved its fully post-quantum target from 2029 to the end of 2027 under Project Quantum Leap. Public endpoint observations are consistent with production hybrid TLS deployment. Customer-path coverage requires per-path measurement.
 
@@ -51,10 +53,11 @@ The implementation in this repository addresses those cases. Endpoint scanning r
 
 | Source | Relevance |
 |---|---|
-| NSA press release, "NSA Pushes National Security Systems Toward Post-Quantum Cryptography" | Announcement context |
+| NSA press release, "NSA Advises Immediate Transition to Post-Quantum Cryptography to Protect National Security Systems" | Announcement context |
 | NSA PP-26-4956, "Immediate Actions to Push Toward Post-Quantum" | Advisory requirements |
+| Joint statement from OpenAI and Anthropic on recent advances in cryptography | Disclosure scope and limits |
 | IETF RFC 10024 | Hybrid TLS key agreement |
-| Chrome Security Blog | P-256 CA certificate trust change |
+| Chrome Security Blog, "Keeping HTTPS Connections Safe in Chrome" | P-256 CA certificate trust change |
 | Cloudflare Project Quantum Leap announcement | Cloudflare migration target |
-| NIST public statement on recent lattice-algorithm claims | Standards confidence assessment |
+| NIST public statement on recent cryptographic-security research | Standards confidence assessment |
 | Anthropic formal-math lattice-reduction repository | Theoretical lattice research context |

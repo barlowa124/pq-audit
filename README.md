@@ -2,6 +2,8 @@
 
 pq-audit is a TLS posture scanner with a post-quantum focus. Endpoint probing runs at handshake level. Certificate inspection and chain validation are included. Filesystem inventory covers cryptographic material on disk. Output is aimed at migration work driven by NSA advisory PP-26-4956 and the harvest-now-decrypt-later risk model.
 
+NSA released PP-26-4956 with its December 2, 2026 announcement. The advisory makes cryptographic inventory the first immediate action. It applies to National Security System owners and operators, including vendors supporting those systems. They must record algorithms used for key establishment. Signature and certificate algorithms are included. Priority systems are flagged so the inventory can drive remediation order. The announcement also directs NSS owners and operators to prioritize implementation of Commercial National Security Algorithm Suite 2.0 (CNSA 2.0) and identify quantum-vulnerable cryptographic dependencies. Pq-audit implements the scanner-owned evidence portion of that workflow.
+
 Use it only on infrastructure you own or are authorized to assess. The probe sends normal TLS ClientHello messages and does not exploit services. See `THREAT_MODEL.md` for scope and data-handling assumptions.
 
 ## Status
@@ -25,6 +27,7 @@ pq-audit scan --watchlist hosts.txt --json reports/$(date +%F).jsonl
 pq-audit cert server.pem
 pq-audit chain fullchain.pem --root roots.pem --name example.com
 pq-audit inventory /etc/ssl --json cbom.json
+pq-audit compare reports/before.json reports/after.json --json reports/compare.json
 ```
 
 Watchlist files contain one target per line. Blank lines and lines starting with `#` are ignored. Watchlist JSON output is JSON Lines, one scan object per target.
@@ -38,6 +41,17 @@ Scan JSON output carries `schema_version` and `observed_at`. Scanner metadata re
 `chain` validates a PEM bundle against trust anchors. The first certificate is the leaf. Later certificates are presented intermediates. Anchors can come from a `--root` file. A `--ca-dir` directory is also accepted. Certifi is used when no anchor is supplied. Validation covers signatures and validity time. Name constraints and hostname matching are checked. Extended key usage is checked for the selected server or client role. An IP SAN leaf validates against an IP literal name. The same applies when no name is supplied and the leaf has an IP SAN but no DNS SAN.
 
 `inventory` walks a directory and writes a CycloneDX 1.6 CBOM. Certificates and private keys become cryptographic assets. Configuration-derived algorithm names become algorithm or protocol components. CycloneDX-valid output uses namespaced properties for pqaudit-specific findings and compliance details.
+
+`compare` reads two scan JSON reports for the same target. It reports group transitions and protocol transitions. Certificate policy transitions and finding changes are included. Scanner context differences are separated because they can explain probe divergence. Network context differences receive the same treatment. Negative probes count as capability evidence only when handshake rejection is recorded. The command exits 1 when a regression is present and 0 otherwise. Invalid input exits 2.
+
+## PP-26-4956 mapping
+
+| Advisory action | pq-audit evidence | Boundary |
+|---|---|---|
+| Inventory cryptographic use | `inventory` writes a CycloneDX CBOM covering certificates and keys. Configuration tokens and crypto libraries are also recorded. `scan` adds live TLS endpoint evidence. | Product ownership and operational-use context remain organization inputs. Mission criticality also remains an owner decision. |
+| Validate TLS migration | `scan` records the selected protocol and cipher. It also records negotiated groups and deprecated-protocol acceptance. | A completed probe is evidence about that probe only. It does not measure production traffic share. Local OpenSSL support constrains the probe matrix. |
+| Review certificate infrastructure | `cert` reports certificate algorithms and usage constraints. `chain` validates presented chains against trust anchors. `inventory` records static certificate evidence. | Reissuance and implementation correctness stay outside pq-audit. Private-key bytes stay outside reports. |
+| Triage systems pending migration | Policy categories and `cnsa_status` mark quantum-vulnerable or non-CNSA material for migration review. `compare` detects regression or remediation between retained snapshots. | pq-audit is not a live network detection system. Risk acceptance and mitigation ownership stay with the system owner. |
 
 ## Policy model
 
